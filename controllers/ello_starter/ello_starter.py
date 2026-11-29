@@ -1,49 +1,52 @@
-"""eLLo Graph-Based Maze Solver & Ordered Checkpoint Controller.
+"""eLLo Zero-Scan Stack Maze Solver with Discrete (-1 / +1) Cardinal Heading.
 
-Coordinate convention:
-- Initial heading = 0.0 rad = North (+x axis), in meters.
-- Left turn (+pi/2 rad) = West (+y axis); Right turn (-pi/2 rad) = East (-y axis).
-- Moving 5.0 m straight North places a node at (x=5.0, y=0.0).
+Direction Algebra (North = 0 at spawn (x=0.0, y=0.0)):
+- 0: NORTH (+x,  0.0 rad)
+- 1: EAST  (-y, -pi/2 rad)  -> Right turn (+1)
+- 2: SOUTH (-x,  pi rad)    -> U-turn     (+2 / -2)
+- 3: WEST  (+y, +pi/2 rad)  -> Left turn  (-1)
 
-Graph model:
-- JUNCTION nodes: topological decision vertices (start, 3/4-way intersections, dead ends)
-  with (x, y) coordinates and loop-closure snapping to prevent duplicate path traversal.
-- TURN nodes: geometric 90-degree corner waypoints (x, y) logged along edges without
-  wasting time on 360-degree scans.
-- Edges: track state (UNTRIED, EXPLORED, BLOCKED) and intermediate TURN waypoints.
+Memory & Navigation:
+- `TURN` nodes record (x, y) and turn delta (-1 left / +1 right) for every corner.
+- `JUNCTION` nodes record (x, y) and integer branch directions {0, 1, 2, 3}
+  detected in a single forward pass (zero 360° scans).
+- `path_stack` maintains a DFS stack of junction frames to prevent re-entering
+  explored paths and backtrack deterministically.
 """
 
 from collections import deque
+from dataclasses import dataclass
 import math
 import sys
 
 from controller import Camera, Robot
 
 
-# --- Hardware & Geometry Constants (ROBOT_SPEC.md) ---
+# --- Hardware & Geometry (ROBOT_SPEC.md) ---
 IR_NAMES = [f"ir_line_{i}" for i in range(7)]
 IR_WEIGHTS = (-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0)  # index 0 = robot-left (+y)
-SENSOR_BEARING = [math.atan2(0.075 - 0.025 * i, 0.13) for i in range(7)]
 
 WHEEL_RADIUS = 0.10           # m
 AXLE_LENGTH = 0.34            # m
-SENSOR_FORWARD_OFFSET = 0.13  # m: IR array & cameras sit +0.13 m ahead of wheel axle
-TWO_PI = 2.0 * math.pi
+SENSOR_FORWARD_OFFSET = 0.13  # m: IR array & cameras sit +0.13 m ahead of axle
 HALF_PI = math.pi / 2.0
 
-# --- Speeds & PID Control ---
-CRUISE_SPEED = 5.4            # rad/s on straights
-CURVE_MIN_SPEED = 2.1         # rad/s on tight curves
-APPROACH_SPEED = 2.6          # rad/s while centering axle over intersection / parking
-SCAN_SPEED = 2.8              # rad/s during 360-degree junction scan
-TURN_MIN_SPEED = 1.0
-TURN_MAX_SPEED = 2.6
-TURN_GAIN = 2.8
-TURN_TOLERANCE = 0.032        # rad (~1.8 deg)
+# --- Discrete Cardinal Directions (Left = -1, Right = +1) ---
+NORTH, EAST, SOUTH, WEST = 0, 1, 2, 3
+DIR_NAMES = ("NORTH", "EAST", "SOUTH", "WEST")
+DIR_HEADING = (0.0, -HALF_PI, math.pi, HALF_PI)
 
+# --- Speeds & PID ---
+CRUISE_SPEED = 5.6
+CURVE_MIN_SPEED = 2.2
+APPROACH_SPEED = 2.8
+TURN_MIN_SPEED = 1.0
+TURN_MAX_SPEED = 2.8
+TURN_GAIN = 2.9
+TURN_TOLERANCE = 0.030        # rad (~1.7 deg)
 KP, KI, KD = 1.15, 0.015, 0.65
 
-# --- Line & Sensor Thresholds ---
+# --- Sensing & Node Matching ---
 CALIBRATION_STEPS = 20
 LINE_FRACTION = 0.36
 MAX_LINE_SENSORS = 4
@@ -51,26 +54,22 @@ LOST_GRACE_STEPS = 10
 SEARCH_SWEEP_STEPS = 85
 SEARCH_SPEED = 1.4
 
-# --- Junction, Turn & Graph Loop-Closure Parameters ---
-OUTER_CONFIRM_STEPS = 4
-ROAD_CLUSTER_TOL = math.radians(24)
-MIN_ROAD_HITS = 3
-ANGLE_MATCH_TOL = math.radians(28)
-JUNCTION_MERGE_RADIUS = 0.45  # m: snap odometry to existing junction within this radius
-TURN_MERGE_RADIUS = 0.35      # m: deduplicate TURN waypoint nodes
+OUTER_CONFIRM_STEPS = 3       # steps to confirm side/cross line entry
+NODE_MATCH_RADIUS = 0.45      # m: loop-closure / stack-return snap radius
+TURN_MATCH_RADIUS = 0.35      # m: deduplicate TURN nodes
 
 # --- Two-Stage Obstacle Detection ---
-OBSTACLE_PRE_ENTRY = 460.0    # front sensor threshold before committing to an edge
-OBSTACLE_MID_PATH = 530.0     # front sensor threshold while following a corridor (~0.23 m)
+OBSTACLE_PRE_ENTRY = 460.0    # front sensor check before leaving a junction
+OBSTACLE_MID_PATH = 530.0     # front sensor check while following a corridor
 
-# --- Heuristic Edge Weights & Start-Direction Resistance ---
-WEIGHT_LEFT = 1.35            # higher priority to Left turns
-WEIGHT_RIGHT = 1.30           # higher priority to Right turns
-WEIGHT_STRAIGHT = 1.00        # lower priority to Straight
-WEIGHT_REVERSE = 0.15         # avoid U-turns unless backtracking via BFS
-START_RESISTANCE_MAX = 0.85   # max penalty for heading back toward (0, 0)
-RESISTANCE_RAMP_DIST = 12.0   # m of travel to reach full start-direction resistance
-RESISTANCE_RAMP_TIME = 45.0   # s of mission time to reach full start-direction resistance
+# --- Exploration Weights & Ramping Start-Direction Resistance ---
+WEIGHT_LEFT = 1.35            # delta = -1
+WEIGHT_RIGHT = 1.30           # delta = +1
+WEIGHT_STRAIGHT = 1.00        # delta =  0
+WEIGHT_REVERSE = 0.15         # delta = ±2
+START_RESISTANCE_MAX = 0.85
+RESISTANCE_RAMP_DIST = 12.0   # m
+RESISTANCE_RAMP_TIME = 45.0   # s
 
 # --- Checkpoints & Parking (RULES.md) ---
 CHECKPOINTS = ("GREEN", "RED", "BLUE", "YELLOW")
@@ -83,12 +82,12 @@ LED_COLORS = {
 }
 PAD_CONFIRM_FRAMES = 3
 PAD_EXIT_FRAMES = 4
-START_BOX_RADIUS = 0.85       # m around (0, 0) treated as launch area, not GREEN checkpoint
+START_BOX_RADIUS = 0.85       # m around (0, 0) ignored as launch pad
 BLINK_HALF_STEPS = 10
 BLINK_CYCLES = 3
-YELLOW_CENTER_DRIVE = 0.42    # m: compensates for +0.13 m camera offset to center on 0.72 m pad
+YELLOW_CENTER_DRIVE = 0.42    # m: centers 0.35x0.38 m robot inside 0.72x0.72 m YELLOW pad
 
-# --- Edge States ---
+# --- Branch States ---
 UNTRIED = "UNTRIED"
 EXPLORED = "EXPLORED"
 BLOCKED = "BLOCKED"
@@ -102,12 +101,22 @@ def angle_wrap(angle):
     return math.atan2(math.sin(angle), math.cos(angle))
 
 
-def angle_diff(a, b):
-    return abs(angle_wrap(a - b))
+def turn_left(d):
+    """Turn left (-1 mod 4)."""
+    return (d - 1) % 4
+
+
+def turn_right(d):
+    """Turn right (+1 mod 4)."""
+    return (d + 1) % 4
+
+
+def turn_back(d):
+    """Reverse direction (+2 mod 4)."""
+    return (d + 2) % 4
 
 
 def classify_rgb(r, g, b):
-    """Classify downward camera mean RGB into checkpoint name or None."""
     top = max(r, g, b)
     low = min(r, g, b)
     if top < 45.0 or (top - low) / top <= 0.20:
@@ -124,173 +133,49 @@ def classify_rgb(r, g, b):
     return None
 
 
-def cluster_road_bearings(bearings):
-    """Cluster raw relative road sightings into distinct branch bearings in (-pi, pi]."""
-    if not bearings:
-        return []
-    ordered = sorted(b % TWO_PI for b in bearings)
-    clusters = [[ordered[0]]]
-    for b in ordered[1:]:
-        if b - clusters[-1][-1] <= ROAD_CLUSTER_TOL:
-            clusters[-1].append(b)
-        else:
-            clusters.append([b])
-    if len(clusters) >= 2 and (ordered[0] + TWO_PI - clusters[-1][-1]) <= ROAD_CLUSTER_TOL:
-        clusters[0] = clusters[-1] + clusters[0]
-        clusters.pop()
-
-    roads = []
-    for cl in clusters:
-        if len(cl) < MIN_ROAD_HITS:
-            continue
-        s = sum(math.sin(b) for b in cl)
-        c = sum(math.cos(b) for b in cl)
-        roads.append(angle_wrap(math.atan2(s, c)))
-    return roads
+@dataclass
+class TurnNode:
+    node_id: int
+    x: float
+    y: float
+    delta: int                # -1 for Left, +1 for Right
+    from_dir: int
+    to_dir: int
 
 
-class MazeGraph:
-    """Topological + geometric graph storing JUNCTION and TURN nodes."""
+class JunctionNode:
+    def __init__(self, node_id, x, y, available_dirs):
+        self.node_id = node_id
+        self.x = x
+        self.y = y
+        # Map cardinal direction (0..3) -> UNTRIED | EXPLORED | BLOCKED
+        self.branches = {d: UNTRIED for d in available_dirs}
 
-    def __init__(self):
-        self.nodes = {}
-        self.next_id = 0
-        self.checkpoints = {}
+    def add_dirs(self, dirs):
+        for d in dirs:
+            if d not in self.branches:
+                self.branches[d] = UNTRIED
 
-    def add_junction(self, x, y, branch_bearings):
-        """Find existing JUNCTION within JUNCTION_MERGE_RADIUS or create a new one.
-        Returns (node_id, snapped_x, snapped_y, is_new)."""
-        best_id = None
-        best_dist = JUNCTION_MERGE_RADIUS
-        for nid, node in self.nodes.items():
-            if node["type"] != "JUNCTION":
-                continue
-            dist = math.hypot(node["x"] - x, node["y"] - y)
-            if dist <= best_dist:
-                best_id = nid
-                best_dist = dist
+    def mark_branch(self, d, state):
+        if self.branches.get(d) != BLOCKED:
+            self.branches[d] = state
 
-        if best_id is not None:
-            node = self.nodes[best_id]
-            for b in branch_bearings:
-                if self.match_branch(best_id, b) is None:
-                    node["branches"].append({
-                        "bearing": angle_wrap(b),
-                        "state": UNTRIED,
-                        "to_node": None,
-                        "to_branch": None,
-                        "turns": [],
-                        "length": 0.0,
-                    })
-            return best_id, node["x"], node["y"], False
-
-        nid = self.next_id
-        self.next_id += 1
-        branches = []
-        for b in branch_bearings:
-            branches.append({
-                "bearing": angle_wrap(b),
-                "state": UNTRIED,
-                "to_node": None,
-                "to_branch": None,
-                "turns": [],
-                "length": 0.0,
-            })
-        self.nodes[nid] = {
-            "id": nid,
-            "type": "JUNCTION",
-            "x": x,
-            "y": y,
-            "branches": branches,
-        }
-        return nid, x, y, True
-
-    def add_turn_node(self, x, y):
-        """Register a TURN waypoint node (or return an existing one nearby)."""
-        for nid, node in self.nodes.items():
-            if node["type"] == "TURN" and math.hypot(node["x"] - x, node["y"] - y) <= TURN_MERGE_RADIUS:
-                return nid
-        nid = self.next_id
-        self.next_id += 1
-        self.nodes[nid] = {
-            "id": nid,
-            "type": "TURN",
-            "x": x,
-            "y": y,
-            "branches": [],
-        }
-        return nid
-
-    def match_branch(self, node_id, bearing):
-        """Return index of branch on node_id matching absolute `bearing`, or None."""
-        node = self.nodes[node_id]
-        best_idx = None
-        best_err = ANGLE_MATCH_TOL
-        for idx, br in enumerate(node["branches"]):
-            err = angle_diff(br["bearing"], bearing)
-            if err <= best_err:
-                best_err = err
-                best_idx = idx
-        return best_idx
-
-    def link_corridor(self, src_id, src_br, dst_id, dst_br, turn_ids, length):
-        """Connect two junction branches bidirectionally and mark both EXPLORED."""
-        b_src = self.nodes[src_id]["branches"][src_br]
-        b_dst = self.nodes[dst_id]["branches"][dst_br]
-
-        if b_src["state"] != BLOCKED:
-            b_src["state"] = EXPLORED
-        b_src["to_node"] = dst_id
-        b_src["to_branch"] = dst_br
-        b_src["turns"] = list(turn_ids)
-        b_src["length"] = length
-
-        if b_dst["state"] != BLOCKED:
-            b_dst["state"] = EXPLORED
-        b_dst["to_node"] = src_id
-        b_dst["to_branch"] = src_br
-        b_dst["turns"] = list(reversed(turn_ids))
-        b_dst["length"] = length
-
-    def block_branch(self, node_id, branch_idx):
-        """Mark a branch (and its paired reverse link, if known) as BLOCKED."""
-        br = self.nodes[node_id]["branches"][branch_idx]
-        br["state"] = BLOCKED
-        if br["to_node"] is not None and br["to_branch"] is not None:
-            far_br = self.nodes[br["to_node"]]["branches"][br["to_branch"]]
-            far_br["state"] = BLOCKED
-
-    def bfs_to_target(self, start_id, goal_predicate):
-        """Shortest path over non-blocked edges from start_id to any junction satisfying
-        goal_predicate(node_id). Returns (first_branch_idx, target_node_id) or None."""
-        queue = deque([start_id])
-        parent = {start_id: None}
-
-        while queue:
-            curr = queue.popleft()
-            if goal_predicate(curr):
-                if curr == start_id:
-                    return None, start_id
-                step = curr
-                while parent[step][0] != start_id:
-                    step = parent[step][0]
-                return parent[step][1], curr
-
-            for idx, br in enumerate(self.nodes[curr]["branches"]):
-                if br["state"] == BLOCKED or br["to_node"] is None:
-                    continue
-                nxt = br["to_node"]
-                if nxt not in parent:
-                    parent[nxt] = (curr, idx)
-                    queue.append(nxt)
-        return None
+    def untried_dirs(self):
+        return [d for d, st in self.branches.items() if st == UNTRIED]
 
 
-class ElloMazeController:
-    # Finite-state machine states
+@dataclass
+class StackFrame:
+    node_id: int
+    x: float
+    y: float
+    entry_dir: int            # Cardinal direction the robot arrived FROM
+    chosen_dir: int           # Cardinal direction the robot exited ALONG
+
+
+class ElloDiscreteStackController:
     FOLLOW = "FOLLOW"
     APPROACH = "APPROACH"
-    SCAN = "SCAN"
     TURN = "TURN"
     CHECK_ENTRY = "CHECK_ENTRY"
     ABORT_TURN = "ABORT_TURN"
@@ -312,18 +197,16 @@ class ElloMazeController:
         self.led = robot.getDevice("rgb_status_led")
         self.ir = [robot.getDevice(name) for name in IR_NAMES]
 
-        required = [
+        if any(d is None for d in (
             self.left_motor, self.right_motor, self.left_enc, self.right_enc,
             self.front_sensor, self.cam_left, self.cam_right, self.led, *self.ir
-        ]
-        if any(d is None for d in required):
+        )):
             raise RuntimeError("Missing required eLLo device(s).")
 
         self.left_motor.setPosition(float("inf"))
         self.right_motor.setPosition(float("inf"))
         self.left_motor.setVelocity(0.0)
         self.right_motor.setVelocity(0.0)
-
         limits = [m for m in (self.left_motor.getMaxVelocity(), self.right_motor.getMaxVelocity()) if m > 0]
         self.max_vel = min(limits) if limits else 8.0
 
@@ -335,10 +218,11 @@ class ElloMazeController:
         for s in self.ir:
             s.enable(self.step_ms)
 
-        # Pose & Odometry (North = 0.0 rad = +x)
+        # Odometry & Discrete Cardinal Heading (Start = NORTH = 0 at (0.0, 0.0))
         self.x = 0.0
         self.y = 0.0
-        self.heading = 0.0
+        self.dir_idx = NORTH
+        self.heading = DIR_HEADING[NORTH]
         self.travelled = 0.0
         self.last_enc = None
         self.front_buf = deque(maxlen=3)
@@ -350,34 +234,47 @@ class ElloMazeController:
         self.ir_threshold = 165.0
         self.ground_calibrated = False
 
-        # PID Line Following
+        # Line Following & Crossing Detection
         self.integral = 0.0
         self.prev_err = 0.0
         self.last_side = 1.0
         self.lost_steps = 0
         self.outer_votes = 0
-        self.outer_left_seen = False
-        self.outer_right_seen = False
+        self.seen_left = False
+        self.seen_right = False
 
-        # Graph & Navigation State
-        self.graph = MazeGraph()
-        start_id, _, _, _ = self.graph.add_junction(0.0, 0.0, [0.0])
-        self.graph.nodes[start_id]["branches"][0]["state"] = EXPLORED
-        self.active_edge = (start_id, 0)
-        self.edge_start_dist = 0.0
-        self.edge_turns = []
+        # Graph & Stack Memory
+        self.junctions = {}       # node_id -> JunctionNode
+        self.turns = []           # list[TurnNode]
+        self.next_node_id = 0
+
+        start_node = self.register_junction(0.0, 0.0, [NORTH])
+        start_node.mark_branch(NORTH, EXPLORED)
+
+        self.path_stack = [
+            StackFrame(
+                node_id=start_node.node_id,
+                x=0.0,
+                y=0.0,
+                entry_dir=SOUTH,
+                chosen_dir=NORTH,
+            )
+        ]
+        self.backtracking = False
         self.returning_from_rock = False
+
+        # Out-of-order Checkpoint Stack Snapshots & LCA Routing
+        self.checkpoint_stacks = {}
+        self.guided_route = []    # list[(node_id, next_dir)]
 
         # State Machine Registers
         self.state = self.FOLLOW
         self.approach_start_dist = 0.0
-        self.arrival_heading = 0.0
-        self.scan_start_heading = 0.0
-        self.scan_accum = 0.0
-        self.scan_bearings = []
-        self.target_heading = 0.0
-        self.pending_junction = None
-        self.pending_branch = None
+        self.arrival_dir = NORTH
+        self.target_dir = NORTH
+        self.target_heading = DIR_HEADING[NORTH]
+        self.pending_node = None
+        self.pending_dir = None
         self.entry_check_frames = 0
 
         # Checkpoints & LED
@@ -391,6 +288,62 @@ class ElloMazeController:
         self.finish_target_dist = 0.0
         self.steps = 0
 
+    # --- Node Registry & Stack Helpers ---
+    def register_junction(self, x, y, dirs):
+        node = JunctionNode(self.next_node_id, x, y, dirs)
+        self.junctions[self.next_node_id] = node
+        self.next_node_id += 1
+        return node
+
+    def find_junction(self, x, y):
+        best = None
+        best_dist = NODE_MATCH_RADIUS
+        for node in self.junctions.values():
+            d = math.hypot(node.x - x, node.y - y)
+            if d <= best_dist:
+                best_dist = d
+                best = node
+        return best
+
+    def record_turn_node(self, x, y, delta, from_dir, to_dir):
+        for t in self.turns:
+            if math.hypot(t.x - x, t.y - y) <= TURN_MATCH_RADIUS:
+                return t
+        tn = TurnNode(self.next_node_id, x, y, delta, from_dir, to_dir)
+        self.next_node_id += 1
+        self.turns.append(tn)
+        return tn
+
+    def stack_contains(self, node_id):
+        return any(f.node_id == node_id for f in self.path_stack)
+
+    def build_guided_route_to_checkpoint(self, color):
+        """Compute Lowest Common Ancestor (LCA) on `path_stack` to reach saved checkpoint."""
+        target_stack = self.checkpoint_stacks.get(color)
+        if not target_stack:
+            return False
+
+        lca_idx = 0
+        limit = min(len(self.path_stack), len(target_stack))
+        while lca_idx < limit and self.path_stack[lca_idx].node_id == target_stack[lca_idx].node_id:
+            lca_idx += 1
+        lca_idx -= 1
+        if lca_idx < 0:
+            return False
+
+        route = []
+        for i in range(len(self.path_stack) - 1, lca_idx, -1):
+            frame = self.path_stack[i]
+            parent_id = self.path_stack[i - 1].node_id
+            route.append((parent_id, turn_back(frame.entry_dir)))
+
+        for i in range(lca_idx, len(target_stack)):
+            saved = target_stack[i]
+            route.append((saved.node_id, saved.chosen_dir))
+
+        self.guided_route = route
+        return len(route) > 0
+
     # --- Motion & Odometry ---
     def set_wheels(self, left_v, right_v):
         self.left_motor.setVelocity(clamp(left_v, -self.max_vel, self.max_vel))
@@ -401,30 +354,25 @@ class ElloMazeController:
         r_enc = float(self.right_enc.getValue())
         if self.last_enc is None:
             self.last_enc = (l_enc, r_enc)
-            return 0.0
+            return
         dl = (l_enc - self.last_enc[0]) * WHEEL_RADIUS
         dr = (r_enc - self.last_enc[1]) * WHEEL_RADIUS
         self.last_enc = (l_enc, r_enc)
 
         ds = 0.5 * (dl + dr)
         dth = (dr - dl) / AXLE_LENGTH
-        mid_heading = self.heading + 0.5 * dth
-        self.x += ds * math.cos(mid_heading)
-        self.y += ds * math.sin(mid_heading)
+        mid = self.heading + 0.5 * dth
+        self.x += ds * math.cos(mid)
+        self.y += ds * math.sin(mid)
         self.heading = angle_wrap(self.heading + dth)
         self.travelled += abs(ds)
-        return dth
 
-    # --- Sensors & Calibration ---
+    # --- Sensors ---
     def read_ir_valid(self):
-        """Read all 7 IR sensors, rejecting NaN/inf/zero glitches."""
         vals = []
         for s in self.ir:
             v = float(s.getValue())
-            if not math.isfinite(v) or v <= 1.0:
-                vals.append(float("nan"))
-            else:
-                vals.append(v)
+            vals.append(v if (math.isfinite(v) and v > 1.0) else float("nan"))
         return vals
 
     def calibrate_initial(self, samples):
@@ -435,16 +383,12 @@ class ElloMazeController:
             self.ir_threshold = self.black_ref + LINE_FRACTION * (self.ground_ref - self.black_ref)
 
     def refine_ground_calibration(self, vals, bits, on_pad):
-        """Once outside the START box and not on a colored pad, adapt ground_ref to brown floor."""
-        if self.ground_calibrated or on_pad:
-            return
-        if math.hypot(self.x, self.y) < START_BOX_RADIUS:
+        if self.ground_calibrated or on_pad or math.hypot(self.x, self.y) < START_BOX_RADIUS:
             return
         if sum(bits) in (1, 2):
             off_line = [v for v, b in zip(vals, bits) if not b and math.isfinite(v)]
             if len(off_line) >= 4:
-                med_floor = sorted(off_line)[len(off_line) // 2]
-                self.ground_ref = med_floor
+                self.ground_ref = sorted(off_line)[len(off_line) // 2]
                 self.ir_threshold = self.black_ref + LINE_FRACTION * (self.ground_ref - self.black_ref)
                 self.ground_calibrated = True
 
@@ -453,14 +397,11 @@ class ElloMazeController:
 
     def read_front_median(self):
         v = float(self.front_sensor.getValue())
-        if not math.isfinite(v):
-            v = 0.0
-        self.front_buf.append(v)
+        self.front_buf.append(v if math.isfinite(v) else 0.0)
         s = sorted(self.front_buf)
         return s[len(s) // 2]
 
     def detect_pad_color(self):
-        """Return confirmed checkpoint color under either downward camera, or None."""
         for cam in (self.cam_left, self.cam_right):
             img = cam.getImage()
             if img is None:
@@ -480,85 +421,105 @@ class ElloMazeController:
                     return color
         return None
 
-    # --- Heuristic Scoring & Graph Routing ---
-    def score_branch(self, node_x, node_y, arrival_heading, branch_bearing):
-        """Score an UNTRIED branch:
-        - Higher preference for Left and Right turns over Straight.
-        - Increasing resistance against branches pointing back toward the start (0, 0).
-        """
-        rel = angle_wrap(branch_bearing - arrival_heading)
-        if abs(rel - HALF_PI) <= math.radians(35):
-            base_weight = WEIGHT_LEFT
-        elif abs(rel + HALF_PI) <= math.radians(35):
-            base_weight = WEIGHT_RIGHT
-        elif abs(rel) <= math.radians(35):
-            base_weight = WEIGHT_STRAIGHT
-        else:
-            base_weight = WEIGHT_REVERSE
+    # --- Discrete (-1 / +1) Branch Scoring ---
+    def score_branch(self, node_x, node_y, arrival_dir, cand_dir):
+        """Score an UNTRIED cardinal direction using relative turn (-1 Left, +1 Right, 0 Straight)
+        and a ramping resistance against heading back toward (0, 0)."""
+        delta = (cand_dir - arrival_dir) % 4
+        if delta == 3:        # -1 mod 4 = Left
+            base = WEIGHT_LEFT
+        elif delta == 1:      # +1 mod 4 = Right
+            base = WEIGHT_RIGHT
+        elif delta == 0:      #  0 = Straight
+            base = WEIGHT_STRAIGHT
+        else:                 #  2 = Reverse
+            base = WEIGHT_REVERSE
 
         dist_origin = math.hypot(node_x, node_y)
         if dist_origin > 0.35:
-            to_start_x = -node_x / dist_origin
-            to_start_y = -node_y / dist_origin
+            to_start_x, to_start_y = -node_x / dist_origin, -node_y / dist_origin
         else:
             to_start_x, to_start_y = -1.0, 0.0
 
-        br_x = math.cos(branch_bearing)
-        br_y = math.sin(branch_bearing)
-        alignment_to_start = max(0.0, br_x * to_start_x + br_y * to_start_y)
-
+        br_heading = DIR_HEADING[cand_dir]
+        align = max(0.0, math.cos(br_heading) * to_start_x + math.sin(br_heading) * to_start_y)
         elapsed_s = (self.steps * self.step_ms) / 1000.0
         ramp = clamp(
             0.15 + 0.85 * max(self.travelled / RESISTANCE_RAMP_DIST, elapsed_s / RESISTANCE_RAMP_TIME),
             0.15,
             1.0,
         )
-        start_resistance = ramp * START_RESISTANCE_MAX * alignment_to_start
-        return base_weight - start_resistance
+        return base - ramp * START_RESISTANCE_MAX * align
 
-    def select_outgoing_branch(self, node_id, arrival_heading):
-        """Choose next branch at `node_id` using:
-        1) BFS to already-spotted active target checkpoint if mapped.
-        2) Heuristic-weighted UNTRIED branch (Left/Right preferred, start-direction resisted).
-        3) BFS shortest unblocked backtrack to the nearest junction with an UNTRIED branch.
-        """
-        node = self.graph.nodes[node_id]
-        branches = node["branches"]
+    # --- Stack Decision Engine ---
+    def command_turn(self, next_dir, pending_node=None, pending_dir=None):
+        self.target_dir = next_dir
+        self.target_heading = DIR_HEADING[next_dir]
+        self.pending_node = pending_node
+        self.pending_dir = pending_dir
+        self.state = self.TURN
 
-        target_color = CHECKPOINTS[self.target_idx] if self.target_idx < len(CHECKPOINTS) else None
-        if target_color and target_color in self.graph.checkpoints:
-            cp = self.graph.checkpoints[target_color]
-            if cp["node_id"] == node_id:
-                br_idx = cp["branch_idx"]
-                if branches[br_idx]["state"] != BLOCKED:
-                    return br_idx, f"direct to mapped {target_color} checkpoint"
-            else:
-                route = self.graph.bfs_to_target(node_id, lambda nid: nid == cp["node_id"])
-                if route is not None and route[0] is not None:
-                    return route[0], f"BFS route to {target_color} at node {cp['node_id']}"
+    def decide_at_junction(self, node, entry_dir, is_new_visit):
+        """DFS stack decision using integer directions {0, 1, 2, 3}."""
+        # 1. Guided stack route to a previously discovered out-of-order checkpoint
+        if self.guided_route:
+            expected_id, next_dir = self.guided_route[0]
+            if node.node_id == expected_id:
+                self.guided_route.pop(0)
+                if self.path_stack and self.path_stack[-1].node_id != node.node_id:
+                    if len(self.path_stack) >= 2 and self.path_stack[-2].node_id == node.node_id:
+                        self.path_stack.pop()
+                    else:
+                        self.path_stack.append(StackFrame(node.node_id, node.x, node.y, entry_dir, next_dir))
+                if self.path_stack:
+                    self.path_stack[-1].chosen_dir = next_dir
+                self.command_turn(next_dir)
+                return
+            self.guided_route.clear()
 
-        untried = []
-        for idx, br in enumerate(branches):
-            if br["state"] == UNTRIED:
-                sc = self.score_branch(node["x"], node["y"], arrival_heading, br["bearing"])
-                untried.append((sc, idx))
+        # 2. Cycle closure onto an ancestor already on `path_stack` -> immediately turn back
+        if is_new_visit and self.stack_contains(node.node_id) and self.path_stack[-1].node_id != node.node_id:
+            self.backtracking = True
+            self.command_turn(entry_dir)
+            print(f"Cycle at junction {node.node_id}: marked {DIR_NAMES[entry_dir]} EXPLORED; returning.")
+            return
 
+        # 3. Push junction onto `path_stack` if not already top
+        if not self.path_stack or self.path_stack[-1].node_id != node.node_id:
+            self.path_stack.append(StackFrame(node.node_id, node.x, node.y, entry_dir, 0))
+
+        # 4. Choose highest-scoring UNTRIED direction
+        untried = node.untried_dirs()
         if untried:
-            untried.sort(reverse=True)
-            best_idx = untried[0][1]
-            return best_idx, f"heuristic UNTRIED (score={untried[0][0]:.2f})"
+            best_dir = max(
+                untried,
+                key=lambda d: self.score_branch(node.x, node.y, self.arrival_dir, d),
+            )
+            node.mark_branch(best_dir, EXPLORED)
+            self.path_stack[-1].chosen_dir = best_dir
+            self.backtracking = False
+            delta = -1 if (best_dir - self.arrival_dir) % 4 == 3 else (
+                1 if (best_dir - self.arrival_dir) % 4 == 1 else 0
+            )
+            print(f"Stack[{len(self.path_stack)}] Junction {node.node_id} ({node.x:.2f}, {node.y:.2f}) "
+                  f"-> {DIR_NAMES[best_dir]} (delta={delta:+d})")
+            self.command_turn(best_dir, pending_node=node, pending_dir=best_dir)
+            return
 
-        route = self.graph.bfs_to_target(
-            node_id,
-            lambda nid: any(b["state"] == UNTRIED for b in self.graph.nodes[nid]["branches"]),
-        )
-        if route is not None and route[0] is not None:
-            return route[0], f"BFS backtrack toward node {route[1]}"
+        # 5. All branches exhausted -> Pop stack and backtrack along reverse of entry_dir
+        if len(self.path_stack) > 1:
+            popped = self.path_stack.pop()
+            self.backtracking = True
+            ret_dir = turn_back(popped.entry_dir)
+            print(f"Popped Junction {popped.node_id} -> backtracking {DIR_NAMES[ret_dir]} "
+                  f"to Junction {self.path_stack[-1].node_id}")
+            self.command_turn(ret_dir)
+        else:
+            print("Stack empty at root (0, 0): all reachable branches explored.")
+            self.state = self.STOPPED
 
-        return None, "no reachable untried branches remaining"
-
-    # --- PID Line Following ---
-    def follow_line(self, bits, on_pad):
+    # --- PID Line Following & Dead-End ---
+    def follow_line(self, bits):
         count = sum(bits)
         if count == 0 or count > MAX_LINE_SENSORS:
             self.lost_steps += 1
@@ -580,46 +541,39 @@ class ElloMazeController:
         self.integral = clamp(self.integral + err, -15.0, 15.0)
         turn = KP * err + KI * self.integral + KD * d_err
 
-        curve_factor = min(1.0, abs(err) / 1.5 + 0.35 * abs(d_err))
-        speed = CRUISE_SPEED - (CRUISE_SPEED - CURVE_MIN_SPEED) * curve_factor
+        # Gently anchor heading to cardinal direction when centered on a straight line
+        if abs(err) < 0.25 and abs(d_err) < 0.10:
+            cardinal_err = angle_wrap(DIR_HEADING[self.dir_idx] - self.heading)
+            if abs(cardinal_err) < math.radians(12):
+                self.heading = angle_wrap(self.heading + 0.08 * cardinal_err)
+
+        curve = min(1.0, abs(err) / 1.5 + 0.35 * abs(d_err))
+        speed = CRUISE_SPEED - (CRUISE_SPEED - CURVE_MIN_SPEED) * curve
         self.set_wheels(speed + turn, speed - turn)
 
     def park_on_yellow(self, bits):
-        """Advance straight onto the YELLOW checkpoint pad without triggering dead-end U-turns."""
         count = sum(bits)
         if 1 <= count <= MAX_LINE_SENSORS:
             err = sum(w for w, b in zip(IR_WEIGHTS, bits) if b) / count
-            turn = 0.8 * err
-            self.set_wheels(APPROACH_SPEED + turn, APPROACH_SPEED - turn)
+            self.set_wheels(APPROACH_SPEED + 0.8 * err, APPROACH_SPEED - 0.8 * err)
         else:
-            # Line ended inside the YELLOW square: drive straight forward to center footprint
             self.set_wheels(APPROACH_SPEED, APPROACH_SPEED)
 
     def handle_dead_end(self):
-        """Treat line termination as a degree-1 JUNCTION node and turn 180° back."""
         if self.target_idx >= len(CHECKPOINTS) or self.state in (self.FINISH, self.STOPPED):
             self.set_wheels(0.0, 0.0)
             self.state = self.STOPPED
             return
 
         self.set_wheels(0.0, 0.0)
-        back_bearing = angle_wrap(self.heading + math.pi)
-        nid, sx, sy, _ = self.graph.add_junction(self.x, self.y, [back_bearing])
-        self.x, self.y = sx, sy
-        in_idx = self.graph.match_branch(nid, back_bearing)
-
-        if self.active_edge is not None and not self.returning_from_rock and in_idx is not None:
-            src_id, src_br = self.active_edge
-            corridor_len = self.travelled - self.edge_start_dist
-            self.graph.link_corridor(src_id, src_br, nid, in_idx, self.edge_turns, corridor_len)
-
+        self.backtracking = True
         self.returning_from_rock = False
-        self.active_edge = (nid, in_idx) if in_idx is not None else None
-        self.edge_start_dist = self.travelled
-        self.edge_turns = []
-        self.target_heading = back_bearing
-        self.state = self.TURN
-        print(f"Dead end mapped as JUNCTION {nid} at ({self.x:.2f}, {self.y:.2f}); turning around.")
+        self.target_dir = turn_back(self.dir_idx)
+        self.target_heading = DIR_HEADING[self.target_dir]
+        self.state = self.ABORT_TURN
+        top_id = self.path_stack[-1].node_id if self.path_stack else 0
+        print(f"Dead end at ({self.x:.2f}, {self.y:.2f}); U-turning {DIR_NAMES[self.target_dir]} "
+              f"back to Junction {top_id}.")
 
     # --- Checkpoints & LED ---
     def update_led(self):
@@ -638,16 +592,14 @@ class ElloMazeController:
 
     def process_checkpoint(self, color):
         if color == "GREEN" and math.hypot(self.x, self.y) < START_BOX_RADIUS:
-            return  # Ignore launch START pad
+            return
 
-        if color not in self.graph.checkpoints and self.active_edge is not None:
-            self.graph.checkpoints[color] = {
-                "node_id": self.active_edge[0],
-                "branch_idx": self.active_edge[1],
-                "x": self.x,
-                "y": self.y,
-            }
-            print(f"Mapped checkpoint {color} at ({self.x:.2f}, {self.y:.2f}) via node {self.active_edge[0]}")
+        if color not in self.checkpoint_stacks:
+            self.checkpoint_stacks[color] = [
+                StackFrame(f.node_id, f.x, f.y, f.entry_dir, f.chosen_dir)
+                for f in self.path_stack
+            ]
+            print(f"Saved stack path to {color} (depth {len(self.path_stack)})")
 
         expected = CHECKPOINTS[self.target_idx] if self.target_idx < len(CHECKPOINTS) else None
         if color == expected:
@@ -659,7 +611,11 @@ class ElloMazeController:
             if color == "YELLOW":
                 self.finish_target_dist = self.travelled + YELLOW_CENTER_DRIVE
                 self.state = self.FINISH
-                print(f"Centering full footprint inside YELLOW ({YELLOW_CENTER_DRIVE:.2f} m)...")
+                return
+
+            next_color = CHECKPOINTS[self.target_idx] if self.target_idx < len(CHECKPOINTS) else None
+            if next_color and next_color in self.checkpoint_stacks:
+                self.build_guided_route_to_checkpoint(next_color)
 
     # --- Main Control Loop ---
     def run(self):
@@ -668,10 +624,9 @@ class ElloMazeController:
 
         while self.robot.step(self.step_ms) != -1:
             self.steps += 1
-            dth = self.update_odometry()
+            self.update_odometry()
             vals = self.read_ir_valid()
 
-            # Initial IR calibration
             if len(cal_samples) < CALIBRATION_STEPS:
                 cal_samples.append(vals)
                 self.set_wheels(0.0, 0.0)
@@ -679,7 +634,6 @@ class ElloMazeController:
                     self.calibrate_initial(cal_samples)
                 continue
 
-            # Camera checkpoint detection with exit hysteresis
             raw_pad = self.detect_pad_color()
             self.pad_votes.append(raw_pad)
             if (
@@ -703,7 +657,6 @@ class ElloMazeController:
             self.refine_ground_calibration(vals, bits, on_pad)
             self.front_val = self.read_front_median()
 
-            # Hard mission-complete lock so the robot never leaves YELLOW after finishing
             if self.target_idx >= len(CHECKPOINTS) and self.state not in (self.FINISH, self.STOPPED):
                 self.set_wheels(0.0, 0.0)
                 self.led.set(LED_COLORS["YELLOW"])
@@ -713,108 +666,109 @@ class ElloMazeController:
             if self.state == self.FOLLOW:
                 if self.front_val >= OBSTACLE_MID_PATH:
                     self.set_wheels(0.0, 0.0)
-                    if self.active_edge is not None:
-                        src_id, src_br = self.active_edge
-                        self.graph.block_branch(src_id, src_br)
-                        print(f"Obstacle ahead ({self.front_val:.0f}): blocked edge from node {src_id}; turning 180° to backtrack.")
+                    if self.path_stack:
+                        top = self.path_stack[-1]
+                        node = self.junctions[top.node_id]
+                        node.mark_branch(top.chosen_dir, BLOCKED)
+                        print(f"Obstacle ({self.front_val:.0f}): marked {DIR_NAMES[top.chosen_dir]} "
+                              f"BLOCKED at Junction {top.node_id}")
                     self.returning_from_rock = True
-                    self.target_heading = angle_wrap(self.heading + math.pi)
+                    self.target_dir = turn_back(self.dir_idx)
+                    self.target_heading = DIR_HEADING[self.target_dir]
                     self.state = self.ABORT_TURN
                     continue
 
-                if not on_pad and (bits[0] or bits[6]):
+                # Trigger intersection/corner approach when outer IR sensors see a branch
+                if not on_pad and (bits[0] or bits[6] or sum(bits) >= 5):
                     self.outer_votes += 1
-                    self.outer_left_seen = self.outer_left_seen or bits[0]
-                    self.outer_right_seen = self.outer_right_seen or bits[6]
+                    self.seen_left = self.seen_left or bits[0] or bits[1]
+                    self.seen_right = self.seen_right or bits[5] or bits[6]
                 else:
                     self.outer_votes = 0
-                    self.outer_left_seen = False
-                    self.outer_right_seen = False
+                    self.seen_left = False
+                    self.seen_right = False
 
                 if self.outer_votes >= OUTER_CONFIRM_STEPS:
                     self.outer_votes = 0
                     self.approach_start_dist = self.travelled
-                    self.arrival_heading = self.heading
+                    self.arrival_dir = self.dir_idx
                     self.state = self.APPROACH
                     continue
 
-                self.follow_line(bits, on_pad)
+                self.follow_line(bits)
 
             elif self.state == self.APPROACH:
+                # Accumulate side branches across the entire 0.13 m crossing entry
+                if not on_pad:
+                    if bits[0] or bits[1]:
+                        self.seen_left = True
+                    if bits[5] or bits[6]:
+                        self.seen_right = True
+
                 if self.travelled - self.approach_start_dist >= SENSOR_FORWARD_OFFSET:
                     self.set_wheels(0.0, 0.0)
-                    straight_continues = any(bits[2:5])
-                    both_sides = self.outer_left_seen and self.outer_right_seen
+                    # Axle is now at crossing center; IR bar is +0.13 m ahead checking straight line
+                    seen_straight = any(bits[2:5])
+                    left_flag = self.seen_left
+                    right_flag = self.seen_right
+                    self.seen_left = False
+                    self.seen_right = False
 
-                    if not straight_continues and not both_sides:
-                        turn_id = self.graph.add_turn_node(self.x, self.y)
-                        if not self.edge_turns or self.edge_turns[-1] != turn_id:
-                            self.edge_turns.append(turn_id)
-                        turn_dir = HALF_PI if self.outer_left_seen else -HALF_PI
-                        self.target_heading = angle_wrap(self.arrival_heading + turn_dir)
-                        self.outer_left_seen = False
-                        self.outer_right_seen = False
-                        self.state = self.TURN
+                    outgoing_count = int(left_flag) + int(seen_straight) + int(right_flag)
+
+                    # 0. False alarm -> continue straight
+                    if outgoing_count == 0 or (outgoing_count == 1 and seen_straight):
+                        self.state = self.FOLLOW
+                        continue
+
+                    # 1. Pure 90° Corner (TURN node: -1 Left or +1 Right, no straight continuation)
+                    if outgoing_count == 1 and not seen_straight:
+                        if left_flag:
+                            delta = -1
+                            next_dir = turn_left(self.arrival_dir)
+                        else:
+                            delta = +1
+                            next_dir = turn_right(self.arrival_dir)
+                        self.record_turn_node(self.x, self.y, delta, self.arrival_dir, next_dir)
+                        self.command_turn(next_dir)
+                        continue
+
+                    # 2. Multi-way JUNCTION detected without 360° scan!
+                    entry_dir = turn_back(self.arrival_dir)
+                    avail_dirs = [entry_dir]
+                    if left_flag:
+                        avail_dirs.append(turn_left(self.arrival_dir))
+                    if seen_straight:
+                        avail_dirs.append(self.arrival_dir)
+                    if right_flag:
+                        avail_dirs.append(turn_right(self.arrival_dir))
+
+                    known = self.find_junction(self.x, self.y)
+                    if known is not None:
+                        self.x, self.y = known.x, known.y
+                        known.add_dirs(avail_dirs)
+                        known.mark_branch(entry_dir, EXPLORED)
+                        was_new_visit = not (self.backtracking or self.returning_from_rock)
+                        self.returning_from_rock = False
+                        self.decide_at_junction(known, entry_dir, is_new_visit=was_new_visit)
                     else:
-                        self.outer_left_seen = False
-                        self.outer_right_seen = False
-                        self.scan_start_heading = self.heading
-                        self.scan_accum = 0.0
-                        self.scan_bearings = []
-                        self.state = self.SCAN
+                        node = self.register_junction(self.x, self.y, avail_dirs)
+                        node.mark_branch(entry_dir, EXPLORED)
+                        self.returning_from_rock = False
+                        self.decide_at_junction(node, entry_dir, is_new_visit=True)
                 else:
                     self.set_wheels(APPROACH_SPEED, APPROACH_SPEED)
-
-            elif self.state == self.SCAN:
-                self.scan_accum += abs(dth)
-                if not on_pad:
-                    for i, active in enumerate(bits):
-                        if active:
-                            self.scan_bearings.append(
-                                self.heading + SENSOR_BEARING[i] - self.scan_start_heading
-                            )
-
-                if self.scan_accum >= TWO_PI:
-                    self.set_wheels(0.0, 0.0)
-                    rel_roads = cluster_road_bearings(self.scan_bearings)
-                    abs_roads = [angle_wrap(self.scan_start_heading + r) for r in rel_roads]
-
-                    entry_bearing = angle_wrap(self.arrival_heading + math.pi)
-                    if not any(angle_diff(b, entry_bearing) <= ANGLE_MATCH_TOL for b in abs_roads):
-                        abs_roads.append(entry_bearing)
-
-                    nid, sx, sy, is_new = self.graph.add_junction(self.x, self.y, abs_roads)
-                    self.x, self.y = sx, sy
-                    in_br = self.graph.match_branch(nid, entry_bearing)
-
-                    if self.active_edge is not None and not self.returning_from_rock and in_br is not None:
-                        src_id, src_br = self.active_edge
-                        if src_id != nid or src_br != in_br:
-                            corridor_len = self.travelled - self.edge_start_dist
-                            self.graph.link_corridor(
-                                src_id, src_br, nid, in_br, self.edge_turns, corridor_len
-                            )
-                    elif in_br is not None and self.graph.nodes[nid]["branches"][in_br]["state"] == UNTRIED:
-                        self.graph.nodes[nid]["branches"][in_br]["state"] = EXPLORED
-
-                    self.returning_from_rock = False
-                    print(f"JUNCTION {nid} ({'NEW' if is_new else 'KNOWN'}) at ({self.x:.2f}, {self.y:.2f}) "
-                          f"with {len(self.graph.nodes[nid]['branches'])} branches")
-
-                    self.pending_junction = nid
-                    self.choose_and_turn_at_junction(nid)
-                else:
-                    self.set_wheels(-SCAN_SPEED, SCAN_SPEED)
 
             elif self.state == self.TURN:
                 err = angle_wrap(self.target_heading - self.heading)
                 if abs(err) <= TURN_TOLERANCE:
                     self.set_wheels(0.0, 0.0)
+                    self.dir_idx = self.target_dir
                     self.heading = self.target_heading
                     self.prev_err = 0.0
                     self.integral = 0.0
                     self.lost_steps = 0
-                    if self.pending_junction is not None and self.pending_branch is not None:
+                    if self.pending_node is not None and self.pending_dir is not None:
                         self.entry_check_frames = 3
                         self.state = self.CHECK_ENTRY
                     else:
@@ -828,27 +782,24 @@ class ElloMazeController:
                 self.set_wheels(0.0, 0.0)
                 self.entry_check_frames -= 1
                 if self.entry_check_frames <= 0:
-                    nid = self.pending_junction
-                    br_idx = self.pending_branch
+                    node = self.pending_node
+                    chosen_d = self.pending_dir
+                    self.pending_node = None
+                    self.pending_dir = None
                     if self.front_val >= OBSTACLE_PRE_ENTRY:
-                        print(f"Pre-entry check: obstacle on node {nid} branch {br_idx} "
-                              f"(front={self.front_val:.0f}); marking BLOCKED.")
-                        self.graph.block_branch(nid, br_idx)
-                        self.choose_and_turn_at_junction(nid)
+                        print(f"Pre-entry obstacle at Junction {node.node_id} {DIR_NAMES[chosen_d]}; "
+                              f"marking BLOCKED.")
+                        node.mark_branch(chosen_d, BLOCKED)
+                        entry_d = self.path_stack[-1].entry_dir if self.path_stack else SOUTH
+                        self.decide_at_junction(node, entry_d, is_new_visit=False)
                     else:
-                        if self.graph.nodes[nid]["branches"][br_idx]["state"] == UNTRIED:
-                            self.graph.nodes[nid]["branches"][br_idx]["state"] = EXPLORED
-                        self.active_edge = (nid, br_idx)
-                        self.edge_start_dist = self.travelled
-                        self.edge_turns = []
-                        self.pending_junction = None
-                        self.pending_branch = None
                         self.state = self.FOLLOW
 
             elif self.state == self.ABORT_TURN:
                 err = angle_wrap(self.target_heading - self.heading)
                 if abs(err) <= TURN_TOLERANCE:
                     self.set_wheels(0.0, 0.0)
+                    self.dir_idx = self.target_dir
                     self.heading = self.target_heading
                     self.prev_err = 0.0
                     self.integral = 0.0
@@ -871,25 +822,10 @@ class ElloMazeController:
             else:  # STOPPED
                 self.set_wheels(0.0, 0.0)
 
-    def choose_and_turn_at_junction(self, nid):
-        choice, reason = self.select_outgoing_branch(nid, self.arrival_heading)
-        if choice is None:
-            print(f"Exploration exhausted at node {nid}: {reason}")
-            self.pending_junction = None
-            self.pending_branch = None
-            self.state = self.STOPPED
-            return
-
-        self.pending_branch = choice
-        br = self.graph.nodes[nid]["branches"][choice]
-        print(f"Node {nid}: selected branch {choice} (bearing {math.degrees(br['bearing']):+.1f} deg) -> {reason}")
-        self.target_heading = br["bearing"]
-        self.state = self.TURN
-
 
 def main():
     try:
-        ElloMazeController(Robot()).run()
+        ElloDiscreteStackController(Robot()).run()
     except RuntimeError as exc:
         print(f"CONTROLLER ERROR: {exc}", file=sys.stderr)
         return 2
