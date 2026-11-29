@@ -1,14 +1,21 @@
-"""eLLo Zero-Scan Stack + Graph Maze Solver with Discrete (-1 / +1) Cardinal Heading.
+"""good for world with diagnoal and not with diagnoal but returning to starting point in complex mazes"""
 
-Direction Algebra (North = 0 at spawn (x=0.0, y=0.0)):
-- 0: NORTH (+x,  0.0 rad)
-- 1: EAST  (-y, -pi/2 rad)  -> Right turn (+1)
-- 2: SOUTH (-x,  pi rad)    -> U-turn     (+2 / -2)
-- 3: WEST  (+y, +pi/2 rad)  -> Left turn  (-1)
+"""eLLo Stack-Anchored 8-Octant Topological Maze Solver (Orthogonal + Diagonal).
+
+Octant Algebra (N = 0 at spawn (x=0.0, y=0.0), step = pi/4 rad):
+- 0: N  ( 0.0 rad,      +x)
+- 1: NE (-pi/4 rad,     +x, -y) -> Front-Right (+1)
+- 2: E  (-pi/2 rad,         -y) -> Right       (+2)
+- 3: SE (-3*pi/4 rad,   -x, -y) -> Back-Right  (+3)
+- 4: S  ( pi rad,       -x)     -> U-turn      (+4)
+- 5: SW (+3*pi/4 rad,   -x, +y) -> Back-Left   (-3)
+- 6: W  (+pi/2 rad,         +y) -> Left        (-2)
+- 7: NW (+pi/4 rad,     +x, +y) -> Front-Left  (-1)
 """
 
 from collections import deque
 from dataclasses import dataclass
+import heapq
 import math
 import sys
 
@@ -22,12 +29,23 @@ IR_WEIGHTS = (-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0)  # index 0 = robot-left (+y)
 WHEEL_RADIUS = 0.10            # m
 AXLE_LENGTH = 0.34             # m
 SENSOR_FORWARD_OFFSET = 0.13   # m: IR array & cameras sit +0.13 m ahead of axle
+CROSSING_CLEAR_DIST = 0.17     # m: clears cross-tape width before sampling straight/diagonal exits
+QUARTER_PI = math.pi / 4.0
 HALF_PI = math.pi / 2.0
 
-# --- Discrete Cardinal Directions (Left = -1, Right = +1) ---
-NORTH, EAST, SOUTH, WEST = 0, 1, 2, 3
-DIR_NAMES = ("NORTH", "EAST", "SOUTH", "WEST")
-DIR_HEADING = (0.0, -HALF_PI, math.pi, HALF_PI)
+# --- 8-Octant Discrete Directions (Left = -1/-2, Right = +1/+2) ---
+N, NE, E, SE, S, SW, W, NW = range(8)
+DIR_NAMES = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+DIR_HEADING = (
+    0.0,
+    -QUARTER_PI,
+    -HALF_PI,
+    -3.0 * QUARTER_PI,
+    math.pi,
+    3.0 * QUARTER_PI,
+    HALF_PI,
+    QUARTER_PI,
+)
 
 # --- Speeds & PID ---
 CRUISE_SPEED = 5.6
@@ -39,7 +57,7 @@ TURN_GAIN = 2.9
 TURN_TOLERANCE = 0.030         # rad (~1.7 deg)
 KP, KI, KD = 1.15, 0.015, 0.65
 
-# --- Sensing & Node Matching ---
+# --- Sensing & Topological Node Matching ---
 CALIBRATION_STEPS = 20
 LINE_FRACTION = 0.36
 MAX_LINE_SENSORS = 4
@@ -48,24 +66,29 @@ SEARCH_SWEEP_STEPS = 85
 SEARCH_SPEED = 1.4
 
 OUTER_CONFIRM_STEPS = 3        # steps to confirm side/cross line entry
-SIDE_MIN_HITS = 2              # minimum outer-IR hits to confirm a side branch
+SIDE_MIN_HITS = 2              # minimum early outer-IR hits to confirm a 90° branch
+DIAG_MIN_HITS = 2              # minimum late outer-IR hits to confirm a 45° diagonal branch
 JUNCTION_COOLDOWN_DIST = 0.18  # m: travel required after a normal turn before next crossing
-NODE_MATCH_RADIUS = 0.60       # m: unconditional loop-closure / return snap radius
-NODE_SIG_MATCH_RADIUS = 1.20   # m: snap radius when junction branch signature also matches
+NODE_STRICT_RADIUS = 0.48      # m: unconditional junction match radius
+NODE_PORT_RADIUS = 0.95        # m: loop-closure radius when entry octant is still UNTRIED
+BACKTRACK_SNAP_RADIUS = 1.40   # m: generous snap radius when returning to known stack node
 TURN_MATCH_RADIUS = 0.35       # m: deduplicate TURN nodes
 
 # --- Three-Stage Obstacle Detection ---
-OBSTACLE_PRE_ENTRY = 430.0     # stationary check before entering a chosen branch
-OBSTACLE_SLOWDOWN = 340.0      # early warning zone to throttle speed smoothly
-OBSTACLE_MID_PATH = 490.0      # hard stop + U-turn threshold in corridor
+OBSTACLE_PRE_ENTRY = 460.0     # stationary check before entering a chosen branch
+OBSTACLE_SLOWDOWN = 380.0      # early warning zone to throttle speed smoothly
+OBSTACLE_MID_PATH = 525.0      # hard stop + U-turn threshold (real obstacles read 535-660)
+OBSTACLE_CONFIRM_STEPS = 2     # consecutive steps required to filter single-frame spikes
 
-# --- Exploration Weights & Visited-Region Avoidance ---
-WEIGHT_LEFT = 1.35             # delta = -1
-WEIGHT_RIGHT = 1.30            # delta = +1
-WEIGHT_STRAIGHT = 1.00         # delta =  0
-WEIGHT_REVERSE = 0.15          # delta = ±2
+# --- Exploration Weights & Outward Frontier Bias ---
+WEIGHT_LEFT = 1.35             # delta = -1 (-45°) or -2 (-90°)
+WEIGHT_RIGHT = 1.30            # delta = +1 (+45°) or +2 (+90°)
+WEIGHT_STRAIGHT = 1.05         # delta =  0 (0°)
+WEIGHT_SHARP = 1.15            # delta = ±3 (±135°)
+WEIGHT_REVERSE = 0.15          # delta =  4 (180°)
 START_RESISTANCE_MAX = 0.85
-VISITED_REGION_PENALTY = 0.35  # discourages turning toward already-mapped junctions
+VISITED_REGION_PENALTY = 0.40  # discourages turning toward already-mapped junctions
+OUTWARD_FRONTIER_BONUS = 0.25  # rewards pushing away from explored map centroid
 RESISTANCE_RAMP_DIST = 12.0    # m
 RESISTANCE_RAMP_TIME = 45.0    # s
 
@@ -99,16 +122,35 @@ def angle_wrap(angle):
     return math.atan2(math.sin(angle), math.cos(angle))
 
 
-def turn_left(d):
-    return (d - 1) % 4
+def heading_to_octant(heading):
+    """Map continuous heading (rad) to nearest octant 0..7."""
+    return int(round(-angle_wrap(heading) / QUARTER_PI)) % 8
 
 
-def turn_right(d):
-    return (d + 1) % 4
+def octant_delta(from_oct, to_oct):
+    """Signed shortest octant delta in [-4..+3]."""
+    d = (to_oct - from_oct) % 8
+    return d - 8 if d > 4 else d
+
+
+def turn_left_90(d):
+    return (d - 2) % 8
+
+
+def turn_right_90(d):
+    return (d + 2) % 8
+
+
+def turn_left_45(d):
+    return (d - 1) % 8
+
+
+def turn_right_45(d):
+    return (d + 1) % 8
 
 
 def turn_back(d):
-    return (d + 2) % 4
+    return (d + 4) % 8
 
 
 def classify_rgb(r, g, b):
@@ -133,7 +175,7 @@ class TurnNode:
     node_id: int
     x: float
     y: float
-    delta: int                 # -1 for Left, +1 for Right
+    delta: int                 # Signed octant delta (-2=-90°, -1=-45°, +1=+45°, +2=+90°)
     from_dir: int
     to_dir: int
 
@@ -144,16 +186,27 @@ class JunctionNode:
         self.x = x
         self.y = y
         self.branches = {d: UNTRIED for d in available_dirs}
-        # dir -> (neighbor_node_id, neighbor_entry_dir)
+        # dir (0..7) -> (neighbor_node_id, neighbor_entry_dir)
         self.links = {}
 
-    def add_dirs(self, dirs):
+    def add_dirs(self, dirs, prevent_aliasing=False):
+        """Register newly observed octants. When `prevent_aliasing` is True (on revisit),
+        ignore single octants within ±45° of an already-EXPLORED/BLOCKED branch so crooked
+        entry angles never create phantom UNTRIED duplicates of an explored corridor."""
         for d in dirs:
-            if d not in self.branches:
-                self.branches[d] = UNTRIED
+            if d in self.branches:
+                continue
+            if prevent_aliasing:
+                aliased = any(
+                    abs(octant_delta(existing_d, d)) == 1 and st != UNTRIED
+                    for existing_d, st in self.branches.items()
+                )
+                if aliased:
+                    continue
+            self.branches[d] = UNTRIED
 
     def mark_branch(self, d, state):
-        if self.branches.get(d) != BLOCKED:
+        if self.branches.get(d) != BLOCKED or state == UNTRIED:
             self.branches[d] = state
 
     def untried_dirs(self):
@@ -165,8 +218,8 @@ class StackFrame:
     node_id: int
     x: float
     y: float
-    entry_dir: int             # Cardinal direction pointing BACK toward parent node
-    chosen_dir: int            # Cardinal direction taken OUT of this node
+    return_dir: int            # Octant direction pointing BACK toward parent node on stack
+    active_dir: int            # Octant direction currently/last taken OUT of this node
 
 
 class ElloDiscreteStackController:
@@ -214,15 +267,16 @@ class ElloDiscreteStackController:
         for s in self.ir:
             s.enable(self.step_ms)
 
-        # Odometry & Discrete Cardinal Heading (Start = NORTH = 0 at (0.0, 0.0))
+        # Odometry & 8-Octant Discrete Heading (Start = N = 0 at (0.0, 0.0))
         self.x = 0.0
         self.y = 0.0
-        self.dir_idx = NORTH
-        self.heading = DIR_HEADING[NORTH]
+        self.dir_idx = N
+        self.heading = DIR_HEADING[N]
         self.travelled = 0.0
         self.last_enc = None
         self.front_buf = deque(maxlen=3)
         self.front_val = 0.0
+        self.obstacle_hits = 0
 
         # IR Calibration
         self.black_ref = 100.0
@@ -237,27 +291,39 @@ class ElloDiscreteStackController:
         self.lost_steps = 0
         self.straight_stable_steps = 0
         self.outer_votes = 0
-        self.left_hits = 0
-        self.right_hits = 0
+        self.early_left_hits = 0
+        self.early_right_hits = 0
+        self.late_left_hits = 0
+        self.late_right_hits = 0
         self.last_turn_dist = -10.0
 
-        # Graph & Cycle-Free Stack Memory (spawn (0,0) is NOT registered as a junction)
-        self.junctions = {}        # node_id -> JunctionNode
-        self.turns = []            # list[TurnNode]
+        # Topological Graph, Failure Ledger & Strict DFS Call Stack
+        self.junctions = {}              # node_id -> JunctionNode
+        self.turns = []                  # list[TurnNode]
         self.next_node_id = 0
-        self.path_stack = []       # cycle-free list[StackFrame] for checkpoint LCA routing
-        self.active_departure = None  # (origin_node_id, origin_dir) or None
+        self.failed_edges = {}           # (node_id, octant_dir) -> failure count
+        self.edge_traversals = {}        # (node_id, octant_dir) -> traversal count
+
+        root = self.register_junction(0.0, 0.0, [N])
+        root.mark_branch(N, EXPLORED)
+        self.dfs_stack = [
+            StackFrame(node_id=root.node_id, x=0.0, y=0.0, return_dir=S, active_dir=N)
+        ]
+        # Stack localization flags: the robot ALWAYS knows which stack frame it is leaving/returning to
+        self.returning_to_top = False    # True after dead-end/obstacle U-turn back to dfs_stack[-1]
+        self.backtrack_target_id = None  # Parent node_id when popping an exhausted frame
 
         # Out-of-order Checkpoint Stack Snapshots & Guided Routes
-        self.checkpoint_stacks = {}
-        self.guided_route = []     # list[(node_id, next_dir)]
+        self.checkpoint_records = {}     # color -> (anchor_node_id, branch_dir, stack_copy)
+        self.guided_route = []           # list[(node_id, next_dir)]
+        self.guided_is_checkpoint = False
 
         # State Machine Registers
         self.state = self.FOLLOW
         self.approach_start_dist = 0.0
-        self.arrival_dir = NORTH
-        self.target_dir = NORTH
-        self.target_heading = DIR_HEADING[NORTH]
+        self.arrival_dir = N
+        self.target_dir = N
+        self.target_heading = DIR_HEADING[N]
         self.pending_node = None
         self.pending_dir = None
         self.entry_check_frames = 0
@@ -273,7 +339,7 @@ class ElloDiscreteStackController:
         self.finish_target_dist = 0.0
         self.steps = 0
 
-    # --- Node Registry, Bidirectional Corridor Links & Cycle-Free Stack ---
+    # --- Node Registry, Edge Subdivision & Failure Ledger ---
     def register_junction(self, x, y, dirs):
         node = JunctionNode(self.next_node_id, x, y, dirs)
         self.junctions[self.next_node_id] = node
@@ -281,51 +347,72 @@ class ElloDiscreteStackController:
         return node
 
     def link_corridor(self, src_id, src_dir, dst_id, dst_entry_dir):
+        """Link bidirectional corridor ports and prune stale shortcut links if subdivided."""
         if src_id == dst_id and src_dir == dst_entry_dir:
             return
         src = self.junctions.get(src_id)
         dst = self.junctions.get(dst_id)
-        if src is not None and dst is not None:
-            src.links[src_dir] = (dst_id, dst_entry_dir)
-            dst.links[dst_entry_dir] = (src_id, src_dir)
-            src.mark_branch(src_dir, EXPLORED)
-            dst.mark_branch(dst_entry_dir, EXPLORED)
+        if src is None or dst is None:
+            return
 
-    def block_corridor(self, node_id, branch_dir):
-        """Mark branch_dir BLOCKED on both endpoints of the corridor."""
+        if src_dir in src.links:
+            old_id, old_dir = src.links[src_dir]
+            if old_id != dst_id:
+                old_node = self.junctions.get(old_id)
+                if old_node and old_node.links.get(old_dir) == (src_id, src_dir):
+                    del old_node.links[old_dir]
+
+        if dst_entry_dir in dst.links:
+            old_id, old_dir = dst.links[dst_entry_dir]
+            if old_id != src_id:
+                old_node = self.junctions.get(old_id)
+                if old_node and old_node.links.get(old_dir) == (dst_id, dst_entry_dir):
+                    del old_node.links[old_dir]
+
+        src.links[src_dir] = (dst_id, dst_entry_dir)
+        dst.links[dst_entry_dir] = (src_id, src_dir)
+        src.mark_branch(src_dir, EXPLORED)
+        dst.mark_branch(dst_entry_dir, EXPLORED)
+
+    def record_failed_branch(self, node_id, branch_dir):
+        """Record a failed/blocked branch in the ledger and mark both endpoints BLOCKED."""
         node = self.junctions.get(node_id)
         if node is None:
             return
+        key = (node_id, branch_dir)
+        self.failed_edges[key] = self.failed_edges.get(key, 0) + 1
         node.mark_branch(branch_dir, BLOCKED)
+
         if branch_dir in node.links:
             nbr_id, nbr_dir = node.links[branch_dir]
+            nbr_key = (nbr_id, nbr_dir)
+            self.failed_edges[nbr_key] = self.failed_edges.get(nbr_key, 0) + 1
             nbr = self.junctions.get(nbr_id)
             if nbr is not None:
                 nbr.mark_branch(nbr_dir, BLOCKED)
 
-    def find_junction(self, x, y, avail_dirs=None):
-        """Two-tier junction lookup:
-        1) Unconditional match within NODE_MATCH_RADIUS (0.60 m).
-        2) Signature-aware match within NODE_SIG_MATCH_RADIUS (1.20 m) when branch sets overlap.
-        """
-        best_close = None
-        best_close_dist = NODE_MATCH_RADIUS
-        best_sig = None
-        best_sig_dist = NODE_SIG_MATCH_RADIUS
-        cand_set = set(avail_dirs) if avail_dirs else set()
+    def find_loop_closure_junction(self, x, y, entry_dir):
+        """Match an already-mapped junction during forward exploration.
+        Uses strict radius (0.48 m) OR port-verified radius (0.95 m) when `entry_dir`
+        is still UNTRIED on that node (guaranteeing we don't merge with an already-used port)."""
+        best_strict = None
+        best_strict_dist = NODE_STRICT_RADIUS
+        best_port = None
+        best_port_dist = NODE_PORT_RADIUS
 
         for node in self.junctions.values():
+            if node.node_id == 0:
+                continue
             d = math.hypot(node.x - x, node.y - y)
-            if d <= best_close_dist:
-                best_close_dist = d
-                best_close = node
-            if cand_set and len(cand_set) >= 3 and d <= best_sig_dist:
-                overlap = len(set(node.branches.keys()) & cand_set)
-                if overlap >= 3:
-                    best_sig_dist = d
-                    best_sig = node
+            if d <= best_strict_dist:
+                best_strict_dist = d
+                best_strict = node
+            port_state = node.branches.get(entry_dir)
+            if d <= best_port_dist and port_state in (None, UNTRIED):
+                best_port_dist = d
+                best_port = node
 
-        return best_close if best_close is not None else best_sig
+        return best_strict if best_strict is not None else best_port
 
     def record_turn_node(self, x, y, delta, from_dir, to_dir):
         for t in self.turns:
@@ -336,23 +423,59 @@ class ElloDiscreteStackController:
         self.turns.append(tn)
         return tn
 
-    def update_simple_stack(self, node, entry_dir):
-        """Maintain a cycle-free path from the first junction to `node`."""
-        for idx, frame in enumerate(self.path_stack):
-            if frame.node_id == node.node_id:
-                del self.path_stack[idx + 1:]
-                return
-        self.path_stack.append(StackFrame(node.node_id, node.x, node.y, entry_dir, 0))
-
-    def bfs_route_to_untried(self, start_id):
-        """Shortest path over unblocked graph links to nearest junction with an UNTRIED branch."""
-        queue = deque([start_id])
-        parent = {start_id: None}  # node_id -> (prev_id, exit_dir)
+    def rebuild_stack_to_node(self, target_id):
+        """Reconstruct a cycle-free `dfs_stack` from Root(0) to `target_id` over graph links."""
+        queue = deque([0])
+        parent = {0: None}  # node_id -> (prev_id, exit_dir, entry_dir)
 
         while queue:
             curr_id = queue.popleft()
+            if curr_id == target_id:
+                chain = []
+                nid = target_id
+                while parent[nid] is not None:
+                    prev_id, exit_dir, entry_dir = parent[nid]
+                    chain.append((nid, entry_dir, exit_dir))
+                    nid = prev_id
+                chain.reverse()
+
+                root = self.junctions[0]
+                new_stack = [StackFrame(0, root.x, root.y, S, N)]
+                for nid, entry_dir, prev_exit_dir in chain:
+                    new_stack[-1].active_dir = prev_exit_dir
+                    jnode = self.junctions[nid]
+                    new_stack.append(StackFrame(nid, jnode.x, jnode.y, entry_dir, 0))
+                self.dfs_stack = new_stack
+                return
+
             curr = self.junctions[curr_id]
-            if curr_id != start_id and curr.untried_dirs():
+            for d, (nbr_id, nbr_entry) in curr.links.items():
+                if curr.branches.get(d) == BLOCKED:
+                    continue
+                if nbr_id not in parent:
+                    parent[nbr_id] = (curr_id, d, nbr_entry)
+                    queue.append(nbr_id)
+
+    def dijkstra_route(self, start_id, target_id=None, allow_soft_blocked=False):
+        """Shortest path over mapped graph edges.
+        - If `target_id` is None: routes to nearest node (excluding Root 0) with `untried_dirs()`.
+        - If `target_id` is given: routes directly to `target_id`."""
+        dist = {start_id: 0}
+        parent = {start_id: None}  # node_id -> (prev_id, exit_dir)
+        pq = [(0, start_id)]
+
+        while pq:
+            cost, curr_id = heapq.heappop(pq)
+            if cost > dist.get(curr_id, float("inf")):
+                continue
+            curr = self.junctions[curr_id]
+
+            reached = (
+                (curr_id == target_id)
+                if target_id is not None
+                else (curr_id != 0 and curr_id != start_id and bool(curr.untried_dirs()))
+            )
+            if reached:
                 steps = []
                 nid = curr_id
                 while parent[nid] is not None:
@@ -363,37 +486,59 @@ class ElloDiscreteStackController:
                 return steps
 
             for d, (nbr_id, _) in curr.links.items():
-                if curr.branches.get(d) == BLOCKED:
+                if nbr_id == 0:
                     continue
-                if nbr_id not in parent:
+                is_blocked = curr.branches.get(d) == BLOCKED
+                fails = self.failed_edges.get((curr_id, d), 0)
+                if is_blocked:
+                    if not allow_soft_blocked or fails > 1:
+                        continue
+                    base_cost = 40
+                else:
+                    base_cost = 1
+
+                traversals = self.edge_traversals.get((curr_id, d), 0)
+                loop_penalty = 20 * max(0, traversals - 1)
+                new_cost = cost + base_cost + loop_penalty
+                if new_cost < dist.get(nbr_id, float("inf")):
+                    dist[nbr_id] = new_cost
                     parent[nbr_id] = (curr_id, d)
-                    queue.append(nbr_id)
+                    heapq.heappush(pq, (new_cost, nbr_id))
         return None
 
     def build_guided_route_to_checkpoint(self, color):
-        """Compute Lowest Common Ancestor (LCA) on `path_stack` to reach saved checkpoint."""
-        target_stack = self.checkpoint_stacks.get(color)
-        if not target_stack:
+        """Compute LCA route on `dfs_stack` (with Dijkstra fallback) to reach a saved checkpoint."""
+        record = self.checkpoint_records.get(color)
+        if not record:
             return False
-
-        lca_idx = 0
-        limit = min(len(self.path_stack), len(target_stack))
-        while lca_idx < limit and self.path_stack[lca_idx].node_id == target_stack[lca_idx].node_id:
-            lca_idx += 1
-        lca_idx -= 1
-        if lca_idx < 0:
-            return False
+        anchor_id, branch_dir, target_stack = record
 
         route = []
-        for i in range(len(self.path_stack) - 1, lca_idx, -1):
-            frame = self.path_stack[i]
-            route.append((frame.node_id, frame.entry_dir))
-        for i in range(lca_idx, len(target_stack)):
-            saved = target_stack[i]
-            route.append((saved.node_id, saved.chosen_dir))
+        lca_idx = 0
+        limit = min(len(self.dfs_stack), len(target_stack))
+        while lca_idx < limit and self.dfs_stack[lca_idx].node_id == target_stack[lca_idx].node_id:
+            lca_idx += 1
+        lca_idx -= 1
+
+        if lca_idx >= 0:
+            for i in range(len(self.dfs_stack) - 1, lca_idx, -1):
+                frame = self.dfs_stack[i]
+                route.append((frame.node_id, frame.return_dir))
+            for i in range(lca_idx, len(target_stack) - 1):
+                saved = target_stack[i]
+                route.append((saved.node_id, saved.active_dir))
+        elif self.dfs_stack:
+            curr_id = self.dfs_stack[-1].node_id
+            graph_path = self.dijkstra_route(curr_id, target_id=anchor_id, allow_soft_blocked=True)
+            if graph_path is not None:
+                route.extend(graph_path)
+
+        if branch_dir is not None:
+            route.append((anchor_id, branch_dir))
 
         self.guided_route = route
-        return len(route) > 0
+        self.guided_is_checkpoint = len(route) > 0
+        return self.guided_is_checkpoint
 
     # --- Motion & Odometry ---
     def set_wheels(self, left_v, right_v):
@@ -472,18 +617,19 @@ class ElloDiscreteStackController:
                     return color
         return None
 
-    # --- Discrete (-1 / +1) Branch Scoring with Visited-Region Avoidance ---
+    # --- 8-Octant Branch Scoring with Outward Frontier Bias ---
     def score_branch(self, node_id, node_x, node_y, arrival_dir, cand_dir):
-        """Score an UNTRIED cardinal direction while penalizing both return-to-origin
-        and directions aimed directly into clusters of already-visited junctions."""
-        delta = (cand_dir - arrival_dir) % 4
-        if delta == 3:        # -1 mod 4 = Left
-            base = WEIGHT_LEFT
-        elif delta == 1:      # +1 mod 4 = Right
-            base = WEIGHT_RIGHT
-        elif delta == 0:      #  0 = Straight
+        """Score an UNTRIED octant direction (orthogonal or diagonal) to push outward."""
+        delta = octant_delta(arrival_dir, cand_dir)
+        if delta in (-1, -2):         # Left 45° or 90°
+            base = WEIGHT_LEFT + (0.03 if delta == -1 else 0.0)
+        elif delta in (1, 2):        # Right 45° or 90°
+            base = WEIGHT_RIGHT + (0.03 if delta == 1 else 0.0)
+        elif delta == 0:             # Straight
             base = WEIGHT_STRAIGHT
-        else:                 #  2 = Reverse
+        elif abs(delta) == 3:        # Sharp 135° diagonal
+            base = WEIGHT_SHARP
+        else:                        # 180° Reverse
             base = WEIGHT_REVERSE
 
         br_heading = DIR_HEADING[cand_dir]
@@ -511,38 +657,72 @@ class ElloDiscreteStackController:
                 continue
             dx, dy = other.x - node_x, other.y - node_y
             dist = math.hypot(dx, dy)
-            if 0.40 < dist <= 3.5:
+            if 0.35 < dist <= 3.5:
                 align = (hx * dx + hy * dy) / dist
-                if align > 0.85:
+                if align > 0.88:
                     visited_align = max(visited_align, align)
 
-        return base - ramp * START_RESISTANCE_MAX * origin_align - VISITED_REGION_PENALTY * visited_align
+        # 3. Bonus for heading outward from the centroid of mapped junctions
+        outward_bonus = 0.0
+        if len(self.junctions) >= 2:
+            cx = sum(j.x for j in self.junctions.values()) / len(self.junctions)
+            cy = sum(j.y for j in self.junctions.values()) / len(self.junctions)
+            ox, oy = node_x - cx, node_y - cy
+            od = math.hypot(ox, oy)
+            if od > 0.25:
+                outward_bonus = OUTWARD_FRONTIER_BONUS * max(0.0, (hx * ox + hy * oy) / od)
 
-    # --- Graph + Stack Decision Engine ---
+        # 4. Penalize branches with prior failure history
+        prior_fails = self.failed_edges.get((node_id, cand_dir), 0)
+
+        return (
+            base
+            + outward_bonus
+            - ramp * START_RESISTANCE_MAX * origin_align
+            - VISITED_REGION_PENALTY * visited_align
+            - 0.50 * prior_fails
+        )
+
+    # --- Strict Stack-Anchored DFS Decision Engine ---
     def command_turn(self, node, next_dir, check_obstacle=False):
         self.target_dir = next_dir
         self.target_heading = DIR_HEADING[next_dir]
-        self.active_departure = (node.node_id, next_dir)
+        key = (node.node_id, next_dir)
+        self.edge_traversals[key] = self.edge_traversals.get(key, 0) + 1
         self.pending_node = node if check_obstacle else None
         self.pending_dir = next_dir if check_obstacle else None
         self.state = self.TURN
 
-    def decide_at_junction(self, node, entry_dir):
-        """Explore local UNTRIED branches first; otherwise BFS-route to nearest UNTRIED frontier."""
-        self.update_simple_stack(node, entry_dir)
-
-        # 1. Active guided route (checkpoint LCA path or BFS shortest path to next frontier)
+    def step_dfs(self, node):
+        """Execute one step of Stack-Anchored DFS at `node`:
+        1) Follow active guided route (checkpoint LCA or frontier transfer).
+        2) Pick highest-scoring local UNTRIED branch on `node`.
+        3) Pop exhausted frame and backtrack deterministically to parent frame.
+        4) Global Dijkstra recovery if a bridge edge was blocked or disconnected."""
+        # 1. Guided route (checkpoint retrieval or graph transfer to distant UNTRIED frontier)
         if self.guided_route:
             expected_id, next_dir = self.guided_route[0]
-            if node.node_id == expected_id and node.branches.get(next_dir) != BLOCKED:
+            can_follow = (
+                node.node_id == expected_id
+                and (self.guided_is_checkpoint or node.branches.get(next_dir) != BLOCKED)
+            )
+            if can_follow:
                 self.guided_route.pop(0)
-                if self.path_stack:
-                    self.path_stack[-1].chosen_dir = next_dir
+                is_final_cp_spur = self.guided_is_checkpoint and not self.guided_route
+                if not self.guided_route:
+                    self.guided_is_checkpoint = False
+                if self.dfs_stack and self.dfs_stack[-1].node_id == node.node_id:
+                    self.dfs_stack[-1].active_dir = next_dir
+                if not is_final_cp_spur and node.links.get(next_dir):
+                    self.backtrack_target_id = node.links[next_dir][0]
+                else:
+                    self.backtrack_target_id = None
                 self.command_turn(node, next_dir, check_obstacle=False)
                 return
             self.guided_route.clear()
+            self.guided_is_checkpoint = False
 
-        # 2. Choose highest-scoring local UNTRIED direction at this junction
+        # 2. Explore highest-scoring local UNTRIED branch at `node`
         untried = node.untried_dirs()
         if untried:
             best_dir = max(
@@ -550,24 +730,47 @@ class ElloDiscreteStackController:
                 key=lambda d: self.score_branch(node.node_id, node.x, node.y, self.arrival_dir, d),
             )
             node.mark_branch(best_dir, EXPLORED)
-            if self.path_stack:
-                self.path_stack[-1].chosen_dir = best_dir
-            delta = -1 if (best_dir - self.arrival_dir) % 4 == 3 else (
-                1 if (best_dir - self.arrival_dir) % 4 == 1 else 0
-            )
-            print(f"Junction {node.node_id} ({node.x:.2f}, {node.y:.2f}) "
+            if self.dfs_stack and self.dfs_stack[-1].node_id == node.node_id:
+                self.dfs_stack[-1].active_dir = best_dir
+            self.returning_to_top = False
+            self.backtrack_target_id = None
+            delta = octant_delta(self.arrival_dir, best_dir)
+            print(f"Stack[{len(self.dfs_stack)}] Node {node.node_id} ({node.x:.2f}, {node.y:.2f}) "
                   f"-> {DIR_NAMES[best_dir]} (delta={delta:+d})")
             self.command_turn(node, best_dir, check_obstacle=True)
             return
 
-        # 3. All local branches exhausted -> shortest BFS route to nearest junction with UNTRIED dirs
-        route = self.bfs_route_to_untried(node.node_id)
+        # 3. `node` has zero UNTRIED branches -> Pop stack and backtrack to parent junction
+        if len(self.dfs_stack) > 2:
+            exhausted = self.dfs_stack.pop()
+            parent = self.dfs_stack[-1]
+            ret_dir = exhausted.return_dir
+            if node.branches.get(ret_dir) != BLOCKED:
+                self.returning_to_top = False
+                self.backtrack_target_id = parent.node_id
+                print(f"Popped Node {exhausted.node_id} -> backtracking {DIR_NAMES[ret_dir]} "
+                      f"to Parent Node {parent.node_id}")
+                self.command_turn(node, ret_dir, check_obstacle=False)
+                return
+
+        # 4. At stack base (or return edge blocked) -> Dijkstra to nearest UNTRIED node anywhere in map
+        route = self.dijkstra_route(node.node_id, target_id=None, allow_soft_blocked=False)
+        if route is None:
+            route = self.dijkstra_route(node.node_id, target_id=None, allow_soft_blocked=True)
+            if route:
+                for nid, bdir in route:
+                    if self.junctions[nid].branches.get(bdir) == BLOCKED:
+                        self.junctions[nid].mark_branch(bdir, UNTRIED)
+
         if route:
+            first_id, first_dir = route[0]
+            if self.dfs_stack and self.dfs_stack[-1].node_id == first_id:
+                self.dfs_stack[-1].active_dir = first_dir
             self.guided_route = route[1:]
-            first_dir = route[0][1]
-            if self.path_stack:
-                self.path_stack[-1].chosen_dir = first_dir
-            print(f"BFS frontier route from Junction {node.node_id} -> {DIR_NAMES[first_dir]} "
+            self.guided_is_checkpoint = False
+            self.returning_to_top = False
+            self.backtrack_target_id = self.junctions[first_id].links.get(first_dir, (None, None))[0]
+            print(f"Frontier transfer from Node {node.node_id} -> {DIR_NAMES[first_dir]} "
                   f"({len(route)} hop(s))")
             self.command_turn(node, first_dir, check_obstacle=False)
             return
@@ -599,13 +802,15 @@ class ElloDiscreteStackController:
         self.integral = clamp(self.integral + err, -15.0, 15.0)
         turn = KP * err + KI * self.integral + KD * d_err
 
-        # Wide-capture cardinal yaw lock when tracking centered on a straight corridor
+        # 8-Octant yaw lock when tracking centered on a straight orthogonal or diagonal corridor
         if abs(err) <= 0.30 and abs(d_err) <= 0.12:
             self.straight_stable_steps += 1
             if self.straight_stable_steps >= 4:
-                cardinal_err = angle_wrap(DIR_HEADING[self.dir_idx] - self.heading)
-                if abs(cardinal_err) < math.radians(42):
-                    self.heading = angle_wrap(self.heading + 0.15 * cardinal_err)
+                nearest_oct = heading_to_octant(self.heading)
+                oct_err = angle_wrap(DIR_HEADING[nearest_oct] - self.heading)
+                if abs(oct_err) < math.radians(18):
+                    self.dir_idx = nearest_oct
+                    self.heading = angle_wrap(self.heading + 0.12 * oct_err)
         else:
             self.straight_stable_steps = 0
 
@@ -627,12 +832,19 @@ class ElloDiscreteStackController:
 
     def trigger_midpath_abort(self, reason):
         self.set_wheels(0.0, 0.0)
-        if self.active_departure is not None:
-            src_id, src_dir = self.active_departure
-            self.block_corridor(src_id, src_dir)
-            print(f"{reason}: marked {DIR_NAMES[src_dir]} BLOCKED at Junction {src_id}")
-            self.active_departure = None
+        self.obstacle_hits = 0
+        if self.dfs_stack and not self.returning_to_top:
+            top = self.dfs_stack[-1]
+            if self.backtrack_target_id is None and top.active_dir is not None:
+                self.record_failed_branch(top.node_id, top.active_dir)
+                print(f"{reason}: marked {DIR_NAMES[top.active_dir]} BLOCKED at Node {top.node_id}")
+            elif self.backtrack_target_id is not None:
+                # Blocked while backtracking -> keep stack aligned with the node we return to
+                self.backtrack_target_id = top.node_id
         self.guided_route.clear()
+        self.guided_is_checkpoint = False
+        self.returning_to_top = True
+        self.dir_idx = heading_to_octant(self.heading)
         self.target_dir = turn_back(self.dir_idx)
         self.target_heading = DIR_HEADING[self.target_dir]
         self.state = self.ABORT_TURN
@@ -663,12 +875,15 @@ class ElloDiscreteStackController:
         if color == "GREEN" and math.hypot(self.x, self.y) < START_BOX_RADIUS:
             return
 
-        if color not in self.checkpoint_stacks:
-            self.checkpoint_stacks[color] = [
-                StackFrame(f.node_id, f.x, f.y, f.entry_dir, f.chosen_dir)
-                for f in self.path_stack
+        if color not in self.checkpoint_records and self.dfs_stack:
+            top = self.dfs_stack[-1]
+            stack_copy = [
+                StackFrame(f.node_id, f.x, f.y, f.return_dir, f.active_dir)
+                for f in self.dfs_stack
             ]
-            print(f"Saved stack path to {color} (depth {len(self.path_stack)})")
+            self.checkpoint_records[color] = (top.node_id, top.active_dir, stack_copy)
+            print(f"Saved stack path to {color} (Node {top.node_id} via {DIR_NAMES[top.active_dir]}, "
+                  f"depth {len(stack_copy)})")
 
         expected = CHECKPOINTS[self.target_idx] if self.target_idx < len(CHECKPOINTS) else None
         if color == expected:
@@ -683,7 +898,7 @@ class ElloDiscreteStackController:
                 return
 
             next_color = CHECKPOINTS[self.target_idx] if self.target_idx < len(CHECKPOINTS) else None
-            if next_color and next_color in self.checkpoint_stacks:
+            if next_color and next_color in self.checkpoint_records:
                 self.build_guided_route_to_checkpoint(next_color)
 
     # --- Main Control Loop ---
@@ -726,6 +941,11 @@ class ElloDiscreteStackController:
             self.refine_ground_calibration(vals, bits, on_pad)
             self.front_val = self.read_front_median()
 
+            if self.front_val >= OBSTACLE_MID_PATH:
+                self.obstacle_hits += 1
+            else:
+                self.obstacle_hits = 0
+
             if self.target_idx >= len(CHECKPOINTS) and self.state not in (self.FINISH, self.STOPPED):
                 self.set_wheels(0.0, 0.0)
                 self.led.set(LED_COLORS["YELLOW"])
@@ -733,83 +953,116 @@ class ElloDiscreteStackController:
 
             # --- State Machine ---
             if self.state == self.FOLLOW:
-                if self.front_val >= OBSTACLE_MID_PATH:
+                if self.obstacle_hits >= OBSTACLE_CONFIRM_STEPS:
                     self.trigger_midpath_abort(f"Obstacle ({self.front_val:.0f})")
                     continue
 
                 cleared_last_turn = (self.travelled - self.last_turn_dist) >= JUNCTION_COOLDOWN_DIST
-                if cleared_last_turn and not on_pad and (bits[0] or bits[6] or sum(bits) >= 5):
+                pad_covers_bar = on_pad and sum(bits) >= 6
+                if cleared_last_turn and not pad_covers_bar and (bits[0] or bits[6] or sum(bits) >= 5):
                     self.outer_votes += 1
                     if bits[0] or bits[1]:
-                        self.left_hits += 1
+                        self.early_left_hits += 1
                     if bits[5] or bits[6]:
-                        self.right_hits += 1
+                        self.early_right_hits += 1
                 else:
                     self.outer_votes = 0
-                    self.left_hits = 0
-                    self.right_hits = 0
+                    self.early_left_hits = 0
+                    self.early_right_hits = 0
 
                 if self.outer_votes >= OUTER_CONFIRM_STEPS:
                     self.outer_votes = 0
+                    self.late_left_hits = 0
+                    self.late_right_hits = 0
                     self.approach_start_dist = self.travelled
-                    self.arrival_dir = self.dir_idx
+                    self.arrival_dir = heading_to_octant(self.heading)
+                    self.dir_idx = self.arrival_dir
                     self.state = self.APPROACH
                     continue
 
                 self.follow_line(bits)
 
             elif self.state == self.APPROACH:
-                if self.front_val >= OBSTACLE_MID_PATH:
+                if self.obstacle_hits >= OBSTACLE_CONFIRM_STEPS:
                     self.trigger_midpath_abort(f"Obstacle ({self.front_val:.0f}) during approach")
                     continue
 
-                if not on_pad:
+                dist_in = self.travelled - self.approach_start_dist
+                if dist_in <= SENSOR_FORWARD_OFFSET:
                     if bits[0] or bits[1]:
-                        self.left_hits += 1
+                        self.early_left_hits += 1
                     if bits[5] or bits[6]:
-                        self.right_hits += 1
+                        self.early_right_hits += 1
+                else:
+                    if bits[0] or (bits[1] and not bits[2]):
+                        self.late_left_hits += 1
+                    if bits[6] or (bits[5] and not bits[4]):
+                        self.late_right_hits += 1
 
-                if self.travelled - self.approach_start_dist >= SENSOR_FORWARD_OFFSET:
+                if dist_in >= CROSSING_CLEAR_DIST:
                     self.set_wheels(0.0, 0.0)
                     seen_straight = any(bits[2:5])
-                    left_flag = self.left_hits >= SIDE_MIN_HITS
-                    right_flag = self.right_hits >= SIDE_MIN_HITS
-                    self.left_hits = 0
-                    self.right_hits = 0
+                    left_90 = self.early_left_hits >= SIDE_MIN_HITS
+                    right_90 = self.early_right_hits >= SIDE_MIN_HITS
+                    left_45 = (self.late_left_hits >= DIAG_MIN_HITS) or (
+                        bits[0] and (not seen_straight or not bits[1])
+                    )
+                    right_45 = (self.late_right_hits >= DIAG_MIN_HITS) or (
+                        bits[6] and (not seen_straight or not bits[5])
+                    )
+                    self.early_left_hits = 0
+                    self.early_right_hits = 0
+                    self.late_left_hits = 0
+                    self.late_right_hits = 0
 
                     entry_dir = turn_back(self.arrival_dir)
                     avail_dirs = [entry_dir]
-                    if left_flag:
-                        avail_dirs.append(turn_left(self.arrival_dir))
+                    if left_90:
+                        avail_dirs.append(turn_left_90(self.arrival_dir))
+                    if left_45:
+                        avail_dirs.append(turn_left_45(self.arrival_dir))
                     if seen_straight:
                         avail_dirs.append(self.arrival_dir)
-                    if right_flag:
-                        avail_dirs.append(turn_right(self.arrival_dir))
+                    if right_45:
+                        avail_dirs.append(turn_right_45(self.arrival_dir))
+                    if right_90:
+                        avail_dirs.append(turn_right_90(self.arrival_dir))
+                    avail_dirs = list(dict.fromkeys(avail_dirs))
 
-                    known = self.find_junction(self.x, self.y, avail_dirs)
-                    if known is not None:
-                        self.x, self.y = known.x, known.y
-                        known.add_dirs(avail_dirs)
-                        known.mark_branch(entry_dir, EXPLORED)
-                        if self.active_departure is not None:
-                            src_id, src_dir = self.active_departure
-                            self.link_corridor(src_id, src_dir, known.node_id, entry_dir)
-                        self.decide_at_junction(known, entry_dir)
-                        continue
+                    outgoing = [d for d in avail_dirs if d != entry_dir]
 
-                    outgoing_count = int(left_flag) + int(seen_straight) + int(right_flag)
+                    # A. Returning from dead end/obstacle -> deterministically arrive back at dfs_stack[-1]
+                    if self.returning_to_top and self.dfs_stack:
+                        top = self.dfs_stack[-1]
+                        top_node = self.junctions[top.node_id]
+                        if math.hypot(self.x - top_node.x, self.y - top_node.y) <= BACKTRACK_SNAP_RADIUS or len(outgoing) >= 2:
+                            self.x, self.y = top_node.x, top_node.y
+                            top_node.add_dirs(avail_dirs, prevent_aliasing=True)
+                            self.returning_to_top = False
+                            self.step_dfs(top_node)
+                            continue
 
-                    if outgoing_count == 0 or (outgoing_count == 1 and seen_straight):
+                    # B. Backtracking along a known graph edge -> deterministically snap to target parent
+                    if self.backtrack_target_id is not None and self.backtrack_target_id in self.junctions:
+                        target_node = self.junctions[self.backtrack_target_id]
+                        dist_to_target = math.hypot(self.x - target_node.x, self.y - target_node.y)
+                        if dist_to_target <= BACKTRACK_SNAP_RADIUS:
+                            self.x, self.y = target_node.x, target_node.y
+                            target_node.add_dirs(avail_dirs, prevent_aliasing=True)
+                            target_node.mark_branch(entry_dir, EXPLORED)
+                            self.backtrack_target_id = None
+                            self.rebuild_stack_to_node(target_node.node_id)
+                            self.step_dfs(target_node)
+                            continue
+
+                    # Pure L-corner / 45°-bend (no junction split) -> turn without pushing to stack
+                    if not outgoing or (len(outgoing) == 1 and outgoing[0] == self.arrival_dir):
                         self.state = self.FOLLOW
                         continue
 
-                    if outgoing_count == 1 and not seen_straight:
-                        if left_flag:
-                            delta = -1
-                            next_dir = turn_left(self.arrival_dir)
-                        else:
-                            delta = +1
-                            next_dir = turn_right(self.arrival_dir)
+                    if len(outgoing) == 1:
+                        next_dir = outgoing[0]
+                        delta = octant_delta(self.arrival_dir, next_dir)
                         self.record_turn_node(self.x, self.y, delta, self.arrival_dir, next_dir)
                         self.target_dir = next_dir
                         self.target_heading = DIR_HEADING[next_dir]
@@ -818,12 +1071,29 @@ class ElloDiscreteStackController:
                         self.state = self.TURN
                         continue
 
+                    # C. Multi-way Junction reached during forward exploration
+                    parent_frame = self.dfs_stack[-1]
+                    known = self.find_loop_closure_junction(self.x, self.y, entry_dir)
+                    if known is not None:
+                        # Loop closure onto an already-mapped junction!
+                        # Link both ends, mark EXPLORED, and immediately bounce back to dfs_stack[-1].
+                        self.x, self.y = known.x, known.y
+                        known.add_dirs(avail_dirs, prevent_aliasing=True)
+                        self.link_corridor(parent_frame.node_id, parent_frame.active_dir, known.node_id, entry_dir)
+                        print(f"Loop closure: Node {parent_frame.node_id}[{DIR_NAMES[parent_frame.active_dir]}] "
+                              f"<-> Node {known.node_id}[{DIR_NAMES[entry_dir]}]; bouncing back.")
+                        self.returning_to_top = True
+                        self.backtrack_target_id = None
+                        self.command_turn(known, entry_dir, check_obstacle=False)
+                        continue
+
+                    # Brand-new junction -> register, link to parent, and PUSH onto dfs_stack
                     node = self.register_junction(self.x, self.y, avail_dirs)
-                    node.mark_branch(entry_dir, EXPLORED)
-                    if self.active_departure is not None:
-                        src_id, src_dir = self.active_departure
-                        self.link_corridor(src_id, src_dir, node.node_id, entry_dir)
-                    self.decide_at_junction(node, entry_dir)
+                    self.link_corridor(parent_frame.node_id, parent_frame.active_dir, node.node_id, entry_dir)
+                    self.dfs_stack.append(
+                        StackFrame(node_id=node.node_id, x=node.x, y=node.y, return_dir=entry_dir, active_dir=0)
+                    )
+                    self.step_dfs(node)
                 else:
                     self.set_wheels(APPROACH_SPEED, APPROACH_SPEED)
 
@@ -839,6 +1109,7 @@ class ElloDiscreteStackController:
                     self.lost_steps = 0
                     self.straight_stable_steps = 0
                     self.front_buf.clear()
+                    self.obstacle_hits = 0
                     if self.pending_node is not None and self.pending_dir is not None:
                         self.entry_check_frames = 3
                         self.state = self.CHECK_ENTRY
@@ -857,14 +1128,35 @@ class ElloDiscreteStackController:
                     chosen_d = self.pending_dir
                     self.pending_node = None
                     self.pending_dir = None
+
                     if self.front_val >= OBSTACLE_PRE_ENTRY:
-                        print(f"Pre-entry obstacle at Junction {node.node_id} {DIR_NAMES[chosen_d]}; "
-                              f"marking BLOCKED.")
-                        self.block_corridor(node.node_id, chosen_d)
-                        entry_d = self.path_stack[-1].entry_dir if self.path_stack else SOUTH
-                        self.decide_at_junction(node, entry_d)
-                    else:
+                        print(f"Pre-entry obstacle ({self.front_val:.0f}) at Node {node.node_id} "
+                              f"{DIR_NAMES[chosen_d]}; marking BLOCKED.")
+                        self.record_failed_branch(node.node_id, chosen_d)
+                        self.step_dfs(node)
+                    elif any(bits[1:6]):
                         self.state = self.FOLLOW
+                    elif bits[0] or bits[6]:
+                        adj_dir = turn_left_45(chosen_d) if bits[0] else turn_right_45(chosen_d)
+                        if node.branches.get(adj_dir) in (EXPLORED, BLOCKED):
+                            print(f"Snap target {DIR_NAMES[adj_dir]} at Node {node.node_id} already "
+                                  f"{node.branches[adj_dir]}; rejecting {DIR_NAMES[chosen_d]}.")
+                            self.record_failed_branch(node.node_id, chosen_d)
+                            self.step_dfs(node)
+                        else:
+                            if chosen_d in node.branches and chosen_d not in node.links:
+                                del node.branches[chosen_d]
+                            node.add_dirs([adj_dir])
+                            node.mark_branch(adj_dir, EXPLORED)
+                            if self.dfs_stack and self.dfs_stack[-1].node_id == node.node_id:
+                                self.dfs_stack[-1].active_dir = adj_dir
+                            print(f"Snap-aligned Node {node.node_id} branch {DIR_NAMES[chosen_d]} "
+                                  f"-> {DIR_NAMES[adj_dir]}")
+                            self.command_turn(node, adj_dir, check_obstacle=False)
+                    else:
+                        print(f"No line at Node {node.node_id} {DIR_NAMES[chosen_d]}; marking BLOCKED.")
+                        self.record_failed_branch(node.node_id, chosen_d)
+                        self.step_dfs(node)
 
             elif self.state == self.ABORT_TURN:
                 err = angle_wrap(self.target_heading - self.heading)
@@ -878,6 +1170,7 @@ class ElloDiscreteStackController:
                     self.lost_steps = 0
                     self.straight_stable_steps = 0
                     self.front_buf.clear()
+                    self.obstacle_hits = 0
                     self.state = self.FOLLOW
                 else:
                     w = clamp(TURN_GAIN * abs(err), TURN_MIN_SPEED, TURN_MAX_SPEED)
@@ -885,7 +1178,7 @@ class ElloDiscreteStackController:
                     self.set_wheels(-w, w)
 
             elif self.state == self.FINISH:
-                if self.front_val >= OBSTACLE_MID_PATH or self.travelled >= self.finish_target_dist:
+                if self.obstacle_hits >= OBSTACLE_CONFIRM_STEPS or self.travelled >= self.finish_target_dist:
                     self.set_wheels(0.0, 0.0)
                     self.led.set(LED_COLORS["YELLOW"])
                     print(f"MISSION COMPLETE at ({self.x:.2f}, {self.y:.2f}); wheels stopped.")
