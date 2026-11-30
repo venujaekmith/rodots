@@ -19,17 +19,23 @@ The supplied world is a practice arena. Evaluation may use other undisclosed lay
 2. Extract this entire package to a writable folder. Keep `worlds` and `controllers` together.
 3. Open `worlds/mission_k391_round01.wbt` in Webots.
 4. Open `controllers/ello_starter/ello_starter.py` in Webots' text editor and run. If prompted, reload the world.
-5. Start the simulation. The starter prints all sensor readings, sets the LED green, and keeps the motors stopped.
+5. Start the simulation. The controller calibrates its IR sensors, then runs its maze and checkpoint behavior.
 6. Use Webots **Reset** to restore the robot's starting pose between trials.
 
-The starter is a device example. It does not navigate or recognize checkpoints. Replace it with your own controller. You may use any programming language supported by your Webots R2025a installation; the supplied C starter is only one option.
+The Python controller can be replaced with your own implementation. You may use any programming language supported by your Webots R2025a installation.
 
 For a very short motor and encoder check, temporarily set the robot's `controllerArgs` in your practice copy to `[ "--motor-smoke" ]`, reload, and run. It drives both wheels at 0.5 rad/s from 0.6 to 1.1 simulation seconds, then stops. Remove the argument for normal development.
 
 ## Package contents
 
 - `worlds/mission_k391_round01.wbt`: practice arena and eLLo model.
-- `controllers/ello_starter/`: minimal python controller.
+- `controllers/ello_starter/ello_starter.py`: Webots entry point and application loop.
+- `controllers/ello_starter/hardware_io.py`: device setup and Webots sensor/actuator I/O.
+- `controllers/ello_starter/sensor_processing.py`: IR calibration, filtering, and checkpoint color detection.
+- `controllers/ello_starter/odometry.py`: encoder-based pose and distance estimation.
+- `controllers/ello_starter/drive.py`: wheel control, line following, and parking.
+- `controllers/ello_starter/navigation.py`: maze mapping, exploration, checkpoint routing, and state machine.
+- `controllers/ello_starter/utils.py`: shared constants and geometry helpers.
 - `docs/ROBOT_SPEC.md`: device names, physical dimensions, and sensor behavior.
 - `docs/RULES.md`: mission and evaluation principles.
 - `docs/SUBMISSION.md`: controller handoff checklist.
