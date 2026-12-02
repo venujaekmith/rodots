@@ -1,7 +1,8 @@
 """Optional maze-graph exporter for the eLLo controller (debug/visualisation only).
 
 Duck-typed: reads attributes off the controller, never mutates it. To remove,
-delete this file, the `viz/` folder, and the two `graph_export` lines in ello_starter.py.
+delete this file, the `viz/` folder, and every line in ello_starter.py tagged
+`VIZ-REMOVE` (find them with: grep -n VIZ-REMOVE ello_starter.py).
 
 Writes viz/graph.json (atomic). View with:  cd viz && python3 -m http.server 8000
 """
@@ -20,6 +21,21 @@ _trail = []
 _last_sig = None
 
 
+def _checkpoint_pos(c, rec):
+    """World position of a remembered pad: walk its edge polyline by `offset`, else raw odometry."""
+    path = getattr(c, "edge_paths", {}).get((rec.node_id, rec.out_dir))
+    if path and len(path) > 1:
+        rem = rec.offset
+        for (ax, ay), (bx, by) in zip(path, path[1:]):
+            seg = math.hypot(bx - ax, by - ay)
+            if seg > 1e-9 and rem <= seg:
+                t = rem / seg
+                return ax + t * (bx - ax), ay + t * (by - ay)
+            rem -= seg
+        return path[-1]
+    return rec.x, rec.y
+
+
 def _snapshot(c):
     junctions, edges, seen = [], [], set()
     for n in c.junctions.values():
@@ -35,7 +51,15 @@ def _snapshot(c):
                 path = getattr(c, "edge_paths", {}).get((n.node_id, d))
                 edges.append({"a": n.node_id, "a_dir": d, "b": nid, "b_dir": nd,
                               "path": [[round(px, 3), round(py, 3)] for px, py in path] if path else None})
+    goal = getattr(c, "goal_checkpoint", None)
+    checkpoints = []
+    for rec in getattr(c, "checkpoint_map", {}).values():
+        px, py = _checkpoint_pos(c, rec)
+        checkpoints.append({"color": rec.color, "node": rec.node_id, "dir": rec.out_dir,
+                            "offset": round(rec.offset, 2), "x": px, "y": py,
+                            "attempts": rec.attempts, "goal": rec is goal})
     return {
+        "checkpoints": checkpoints,
         "robot": {"x": c.x, "y": c.y, "heading": c.heading, "state": c.state,
                   "steps": c.steps, "target_idx": c.target_idx},
         "junctions": junctions,

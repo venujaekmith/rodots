@@ -12,7 +12,7 @@ import sys
 
 from controller import Camera, Robot
 
-import graph_export  # optional debug viz; remove with the call in run()
+import graph_export  # VIZ-REMOVE: optional debug viz (also delete the graph_export.update call in run())
 
 
 # --- Hardware & Geometry (ROBOT_SPEC.md) ---
@@ -105,6 +105,9 @@ BLINK_HALF_STEPS = 10
 BLINK_CYCLES = 3
 YELLOW_CENTER_DRIVE = 0.42     # m: centers 0.35x0.38 m robot inside 0.72x0.72 m YELLOW pad
 
+# --- Out-of-order checkpoint memory ---
+GOAL_MAX_ATTEMPTS = 3          # route plans to a remembered pad before the record is declared stale
+
 # --- Branch States ---
 UNTRIED = "UNTRIED"
 EXPLORED = "EXPLORED"
@@ -167,6 +170,18 @@ class TurnNode:
     delta: int
     from_dir: int
     to_dir: int
+
+
+@dataclass
+class CheckpointRecord:
+    """A pad seen out of order, anchored to the graph edge it sits on (odometry-drift safe)."""
+    color: str
+    node_id: int        # junction the pad's edge leaves from (dfs_stack[-1] at sighting)
+    out_dir: int        # cardinal exit dir of that edge
+    offset: float       # path length travelled from that node to the pad
+    x: float            # raw odometry position (display / sanity only)
+    y: float
+    attempts: int = 0   # route plans issued toward this pad
 
 
 class JunctionNode:
@@ -298,6 +313,10 @@ class ElloCardinalStackController:
 
         # Shortest-path guided routes to unexplored frontiers
         self.guided_route = []           # list[(node_id, next_dir)]
+
+        # Out-of-order checkpoint memory
+        self.checkpoint_map = {}         # color -> CheckpointRecord (pads seen before they were due)
+        self.goal_checkpoint = None      # CheckpointRecord we are currently routing back to
 
         # State Machine Registers
         self.state = self.FOLLOW
@@ -445,7 +464,7 @@ class ElloCardinalStackController:
             return math.hypot(nbr.x - curr.x, nbr.y - curr.y)
         return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(path, path[1:]))
 
-    def dijkstra_shortest_path(self, start_id, goal_id, allow_soft_blocked=False):
+    def dijkstra_shortest_path(self, start_id, goal_id, allow_soft_blocked=False, allow_root=False):
         """Return (total_distance_cost, [(node_id, exit_dir), ...]) between two junction nodes."""
         if start_id == goal_id:
             return 0.0, []
@@ -469,7 +488,7 @@ class ElloCardinalStackController:
 
             curr = self.junctions[curr_id]
             for d, (nbr_id, _) in curr.links.items():
-                if nbr_id == 0:
+                if nbr_id == 0 and not (allow_root and nbr_id == goal_id):
                     continue
                 is_blocked = curr.branches.get(d) == BLOCKED
                 fails = self.failed_edges.get((curr_id, d), 0)
@@ -710,7 +729,9 @@ class ElloCardinalStackController:
         # 1. Guided route (Dijkstra jump to distant UNTRIED frontier)
         if self.guided_route:
             expected_id, next_dir = self.guided_route[0]
-            can_follow = node.node_id == expected_id and node.branches.get(next_dir) != BLOCKED
+            can_follow = node.node_id == expected_id and (
+                node.branches.get(next_dir) != BLOCKED or self.is_goal_hop(node.node_id, next_dir)
+            )
             if can_follow:
                 self.guided_route.pop(0)
                 if self.dfs_stack and self.dfs_stack[-1].node_id == node.node_id:
@@ -722,6 +743,10 @@ class ElloCardinalStackController:
                 self.command_turn(node, next_dir, check_obstacle=False)
                 return
             self.guided_route.clear()
+
+        # 1b. A remembered out-of-order pad is now the target -> route straight to it
+        if self.goal_checkpoint is not None and self.plan_goal_route(node):
+            return
 
         # 2. Explore highest-scoring local UNTRIED branch at `node`
         untried = node.untried_dirs()
@@ -778,6 +803,99 @@ class ElloCardinalStackController:
 
         print("All reachable maze branches explored: stopping.")
         self.state = self.STOPPED
+
+    # --- Out-of-order checkpoint memory & return routing ---
+    def record_checkpoint(self, color):
+        """Remember a pad seen before it is due, anchored to the edge being explored."""
+        if color not in CHECKPOINTS or color in self.checkpoint_map:
+            return
+        if CHECKPOINTS.index(color) < self.target_idx:
+            return                                   # already completed
+        # Only anchor while exploring forward: during backtracking/guided travel the stack
+        # top's active_dir and last_decision_dist describe a different edge.
+        if self.returning_to_top or self.backtrack_target_id is not None or not self.dfs_stack:
+            return
+        top = self.dfs_stack[-1]
+        rec = CheckpointRecord(
+            color=color,
+            node_id=top.node_id,
+            out_dir=top.active_dir,
+            offset=max(0.0, self.travelled - self.last_decision_dist),
+            x=self.x,
+            y=self.y,
+        )
+        self.checkpoint_map[color] = rec
+        print(f"CHECKPOINT {color} SEEN OUT OF ORDER: stored at Node {rec.node_id} "
+              f"{DIR_NAMES[rec.out_dir]} +{rec.offset:.2f} m")
+
+    def plan_next_checkpoint(self):
+        """After a confirmation: if the next required color is already known, head back for it."""
+        self.goal_checkpoint = None
+        if self.target_idx >= len(CHECKPOINTS):
+            return
+        rec = self.checkpoint_map.get(CHECKPOINTS[self.target_idx])
+        if rec is None:
+            return
+        rec.attempts = 0
+        self.goal_checkpoint = rec
+        self.guided_route.clear()
+        print(f"Next checkpoint {rec.color} already known: routing to Node {rec.node_id} "
+              f"{DIR_NAMES[rec.out_dir]}")
+        if self.state == self.FOLLOW and not self.returning_to_top and self.backtrack_target_id is None:
+            self.begin_goal_return()
+        # else: the robot is already heading to a node; step_dfs there picks up the goal
+
+    def begin_goal_return(self):
+        """U-turn and drive back to the stack-top junction (no BLOCKED marking, unlike an abort)."""
+        self.set_wheels(0.0, 0.0)
+        self.obstacle_hits = 0
+        self.guided_route.clear()
+        self.corridor_pts = []
+        self.returning_to_top = True
+        self.dir_idx = heading_to_cardinal(self.heading)
+        self.target_dir = turn_back(self.dir_idx)
+        self.target_heading = DIR_HEADING[self.target_dir]
+        self.state = self.ABORT_TURN
+
+    def is_goal_hop(self, node_id, d):
+        """True for the final hop onto the remembered pad's edge. That edge may be flagged BLOCKED
+        only because it is a dead-end spur past the pad (handle_dead_end marks it), so it is
+        still a valid target; GOAL_MAX_ATTEMPTS bounds a genuine obstacle."""
+        g = self.goal_checkpoint
+        return g is not None and g.node_id == node_id and g.out_dir == d
+
+    def plan_goal_route(self, node):
+        """Issue the first hop toward goal_checkpoint's edge. Returns True if a turn was commanded."""
+        rec = self.goal_checkpoint
+        if rec.attempts >= GOAL_MAX_ATTEMPTS:
+            print(f"Checkpoint {rec.color} not found after {rec.attempts} tries: forgetting it.")
+            self.checkpoint_map.pop(rec.color, None)
+            self.goal_checkpoint = None
+            return False
+        route = None
+        for soft in (False, True):
+            _, route = self.dijkstra_shortest_path(node.node_id, rec.node_id, soft, allow_root=True)
+            if route is not None:
+                break
+        if route is None:
+            return False                              # unreachable for now: keep exploring
+        steps = list(route) + [(rec.node_id, rec.out_dir)]
+        first_id, first_dir = steps[0]
+        if first_id != node.node_id:
+            return False
+        if node.branches.get(first_dir) == BLOCKED and not self.is_goal_hop(first_id, first_dir):
+            return False
+        rec.attempts += 1
+        self.guided_route = steps[1:]
+        if self.dfs_stack and self.dfs_stack[-1].node_id == node.node_id:
+            self.dfs_stack[-1].active_dir = first_dir
+        link = node.links.get(first_dir)
+        self.backtrack_target_id = link[0] if link else None
+        self.returning_to_top = False
+        print(f"Goal route to {rec.color} from Node {node.node_id}: {len(steps)} hop(s), "
+              f"try {rec.attempts}/{GOAL_MAX_ATTEMPTS}")
+        self.command_turn(node, first_dir, check_obstacle=False)
+        return True
 
     # --- PID Line Following & Bounded Line-Loss Recovery ---
     def follow_line(self, bits):
@@ -901,8 +1019,13 @@ class ElloCardinalStackController:
 
         expected = CHECKPOINTS[self.target_idx] if self.target_idx < len(CHECKPOINTS) else None
 
+        if color != expected:
+            self.record_checkpoint(color)    # wrong order: remember where it is, keep exploring
+            return
+
         if color == expected:
             self.target_idx += 1
+            self.checkpoint_map.pop(color, None)
             self.blink_color = color
             self.blink_steps_left = BLINK_CYCLES * 2
             self.blink_timer = 0
@@ -910,12 +1033,17 @@ class ElloCardinalStackController:
 
             # Synchronize DFS stack to current anchor so subsequent DFS or routing is clean
             if self.dfs_stack:
+                active = self.dfs_stack[-1].active_dir
                 self.rebuild_stack_to_node(self.dfs_stack[-1].node_id)
+                self.dfs_stack[-1].active_dir = active   # rebuild resets it to N
 
             if color == "YELLOW":
+                self.goal_checkpoint = None
                 self.finish_target_dist = self.travelled + YELLOW_CENTER_DRIVE
                 self.state = self.FINISH
                 return
+
+            self.plan_next_checkpoint()
 
     # --- Main Control Loop ---
     def run(self):
@@ -926,7 +1054,7 @@ class ElloCardinalStackController:
             self.steps += 1
             self.update_odometry()
             self.apply_axis_snap()
-            graph_export.update(self)
+            graph_export.update(self)  # VIZ-REMOVE
             vals = self.read_ir_valid()
 
             if len(cal_samples) < CALIBRATION_STEPS:

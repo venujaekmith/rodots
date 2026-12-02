@@ -1,0 +1,605 @@
+#VRML_SIM R2025a utf8
+
+WorldInfo { basicTimeStep 16 title "REIDBOTS: Mission K-391 — Checkpoint-Order Test" }
+Viewpoint {
+  orientation -0.5773502692 0.5773502692 0.5773502692 2.0944
+  position 0 0 17.4
+  fieldOfView 0.72
+}
+Background { skyColor [ 0.08 0.025 0.012 ] }
+DirectionalLight { direction -0.3 -0.4 -1 intensity 1.15 ambientIntensity 0.75 }
+
+DEF VENUS_GROUND Solid {
+  translation 0 0 -0.10
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.42 0.16 0.075 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 12 9.6 0.20 }
+    }
+  ]
+  name "Venus terrain"
+  boundingObject Box { size 12 9.6 0.20 }
+}
+
+DEF START_BORDER Transform {
+  translation -5.05 -3.65 0.0008
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.94 0.94 0.94 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 1.02 0.76 0.002 }
+    }
+  ]
+}
+DEF START_ZONE Transform {
+  translation -5.05 -3.65 0.002
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.05 0.52 0.08 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 0.91 0.65 0.002 }
+    }
+  ]
+}
+DEF START_IR_CORRIDOR Transform {
+  translation -5.05 -3.65 0.0031
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.42 0.16 0.075 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 0.91 0.2 0.0018 }
+    }
+  ]
+}
+DEF STATION_GREEN Transform {
+  translation -1.050 -3.650 0.0012
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.42 0.86 0.42 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 0.720 0.720 0.002 }
+    }
+  ]
+}
+DEF STATION_RED Transform {
+  translation 2.150 -0.450 0.0012
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.95 0.12 0.10 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 0.720 0.720 0.002 }
+    }
+  ]
+}
+DEF STATION_BLUE Transform {
+  translation -3.450 -2.850 0.0012
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.42 0.52 0.98 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 0.720 0.720 0.002 }
+    }
+  ]
+}
+DEF STATION_YELLOW Transform {
+  translation -3.450 0.350 0.0012
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 1 0.82 0.10 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 0.720 0.720 0.002 }
+    }
+  ]
+}
+DEF TRACK_e_0 Transform {
+  translation -4.250 -3.650 0.0032
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.012 0.012 0.014 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 1.640 0.040 0.004 }
+    }
+  ]
+}
+DEF TRACK_e_1 Transform {
+  translation -2.650 -3.650 0.0032
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.012 0.012 0.014 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 1.640 0.040 0.004 }
+    }
+  ]
+}
+DEF TRACK_e_2 Transform {
+  translation -1.050 -3.650 0.0032
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.012 0.012 0.014 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 1.640 0.040 0.004 }
+    }
+  ]
+}
+DEF TRACK_e_3 Transform {
+  translation 0.550 -3.650 0.0032
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.012 0.012 0.014 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 1.640 0.040 0.004 }
+    }
+  ]
+}
+DEF TRACK_e_4 Transform {
+  translation 2.150 -3.650 0.0032
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.012 0.012 0.014 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 1.640 0.040 0.004 }
+    }
+  ]
+}
+DEF TRACK_e_5 Transform {
+  translation -3.450 -2.850 0.0032
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.012 0.012 0.014 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 0.040 1.640 0.004 }
+    }
+  ]
+}
+DEF TRACK_e_6 Transform {
+  translation -3.450 -1.250 0.0032
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.012 0.012 0.014 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 0.040 1.640 0.004 }
+    }
+  ]
+}
+DEF TRACK_e_7 Transform {
+  translation -3.450 0.350 0.0032
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.012 0.012 0.014 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 0.040 1.640 0.004 }
+    }
+  ]
+}
+DEF TRACK_e_8 Transform {
+  translation -2.650 -2.050 0.0032
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.012 0.012 0.014 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 1.640 0.040 0.004 }
+    }
+  ]
+}
+DEF TRACK_e_9 Transform {
+  translation -1.850 -1.250 0.0032
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.012 0.012 0.014 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 0.040 1.640 0.004 }
+    }
+  ]
+}
+DEF TRACK_e_10 Transform {
+  translation -2.650 -0.450 0.0032
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.012 0.012 0.014 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 1.640 0.040 0.004 }
+    }
+  ]
+}
+DEF TRACK_e_11 Transform {
+  translation -0.250 -2.850 0.0032
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.012 0.012 0.014 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 0.040 1.640 0.004 }
+    }
+  ]
+}
+DEF TRACK_e_12 Transform {
+  translation -0.250 -1.250 0.0032
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.012 0.012 0.014 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 0.040 1.640 0.004 }
+    }
+  ]
+}
+DEF TRACK_e_13 Transform {
+  translation 0.550 -0.450 0.0032
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.012 0.012 0.014 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 1.640 0.040 0.004 }
+    }
+  ]
+}
+DEF TRACK_e_14 Transform {
+  translation 2.150 -0.450 0.0032
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.012 0.012 0.014 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 1.640 0.040 0.004 }
+    }
+  ]
+}
+DEF TRACK_e_15 Transform {
+  translation 1.350 -2.850 0.0032
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.012 0.012 0.014 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 0.040 1.640 0.004 }
+    }
+  ]
+}
+DEF TRACK_e_16 Transform {
+  translation 1.350 -1.250 0.0032
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.012 0.012 0.014 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 0.040 1.640 0.004 }
+    }
+  ]
+}
+DEF TRACK_e_17 Transform {
+  translation 2.150 -2.050 0.0032
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.012 0.012 0.014 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 1.640 0.040 0.004 }
+    }
+  ]
+}
+DEF TRACK_e_18 Transform {
+  translation 2.950 -2.850 0.0032
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.012 0.012 0.014 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 0.040 1.640 0.004 }
+    }
+  ]
+}
+DEF TRACK_e_19 Transform {
+  translation 2.950 -1.250 0.0032
+  children [
+    Shape {
+      appearance PBRAppearance { baseColor 0.012 0.012 0.014 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+      geometry Box { size 0.040 1.640 0.004 }
+    }
+  ]
+}
+DEF BranchBlockRock_LowerSpur Solid {
+  translation -0.250 -1.250 0.30
+  children [
+    Transform {
+      rotation 0.31 0.76 0.56 0.6
+      scale 1 0.8 0.86
+      children [
+        Shape {
+          appearance PBRAppearance { baseColor 0.23 0.09 0.045 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+          geometry Sphere { radius 0.32 subdivision 2 }
+        }
+      ]
+    }
+  ]
+  name "BranchBlockRock_LowerSpur"
+  model "branch-blocking"
+  boundingObject Sphere { radius 0.32 subdivision 1 }
+}
+DEF DecorativeRock_00 Solid {
+  translation -4.200 3.200 0.14
+  children [
+    Transform {
+      rotation 0.31 0.76 0.56 0.6
+      scale 1 0.8 0.86
+      children [
+        Shape {
+          appearance PBRAppearance { baseColor 0.23 0.09 0.045 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+          geometry Sphere { radius 0.16 subdivision 2 }
+        }
+      ]
+    }
+  ]
+  name "DecorativeRock_00"
+  model "decorative"
+  boundingObject Sphere { radius 0.16 subdivision 1 }
+}
+DEF DecorativeRock_01 Solid {
+  translation -1.500 3.400 0.14
+  children [
+    Transform {
+      rotation 0.31 0.76 0.56 0.6
+      scale 1 0.8 0.86
+      children [
+        Shape {
+          appearance PBRAppearance { baseColor 0.23 0.09 0.045 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+          geometry Sphere { radius 0.16 subdivision 2 }
+        }
+      ]
+    }
+  ]
+  name "DecorativeRock_01"
+  model "decorative"
+  boundingObject Sphere { radius 0.16 subdivision 1 }
+}
+DEF DecorativeRock_02 Solid {
+  translation 1.600 3.000 0.14
+  children [
+    Transform {
+      rotation 0.31 0.76 0.56 0.6
+      scale 1 0.8 0.86
+      children [
+        Shape {
+          appearance PBRAppearance { baseColor 0.23 0.09 0.045 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+          geometry Sphere { radius 0.16 subdivision 2 }
+        }
+      ]
+    }
+  ]
+  name "DecorativeRock_02"
+  model "decorative"
+  boundingObject Sphere { radius 0.16 subdivision 1 }
+}
+DEF DecorativeRock_03 Solid {
+  translation 3.900 -3.900 0.14
+  children [
+    Transform {
+      rotation 0.31 0.76 0.56 0.6
+      scale 1 0.8 0.86
+      children [
+        Shape {
+          appearance PBRAppearance { baseColor 0.23 0.09 0.045 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+          geometry Sphere { radius 0.16 subdivision 2 }
+        }
+      ]
+    }
+  ]
+  name "DecorativeRock_03"
+  model "decorative"
+  boundingObject Sphere { radius 0.16 subdivision 1 }
+}
+DEF DecorativeRock_04 Solid {
+  translation 4.600 2.600 0.14
+  children [
+    Transform {
+      rotation 0.31 0.76 0.56 0.6
+      scale 1 0.8 0.86
+      children [
+        Shape {
+          appearance PBRAppearance { baseColor 0.23 0.09 0.045 emissiveColor 0 0 0 roughness 0.85 metalness 0 }
+          geometry Sphere { radius 0.16 subdivision 2 }
+        }
+      ]
+    }
+  ]
+  name "DecorativeRock_04"
+  model "decorative"
+  boundingObject Sphere { radius 0.16 subdivision 1 }
+}
+
+Robot {
+  translation -5.05 -3.65 0.15
+  rotation 0 0 1 0
+  children [
+    Camera {
+      translation 0.13 0.12 -0.105
+      rotation 0 1 0 1.5707963268
+      name "checkpoint_color_left"
+      fieldOfView 0.28
+      width 32
+      height 32
+      near 0.01
+    }
+    Camera {
+      translation 0.13 -0.12 -0.105
+      rotation 0 1 0 1.5707963268
+      name "checkpoint_color_right"
+      fieldOfView 0.28
+      width 32
+      height 32
+      near 0.01
+    }
+    Shape {
+      appearance PBRAppearance { baseColor 0.92 0.76 0.27 roughness 0.65 metalness 0 }
+      geometry Box { size 0.35 0.26 0.11 }
+    }
+    Camera {
+      translation 0.18 0 0.04
+      name "front_camera"
+      fieldOfView 1.0
+      width 320
+      height 240
+    }
+    Camera {
+      translation 0.23 0 0.12
+      rotation 0 1 0 1.5707963268
+      name "down_camera"
+      fieldOfView 1.55
+      width 160
+      height 120
+    }
+    Camera {
+      translation 0.12 0.085 -0.07
+      rotation 0 1 0 1.5707963268
+      name "line_left_camera"
+      fieldOfView 0.35
+      width 16
+      height 16
+    }
+    Camera {
+      translation 0.12 0 -0.07
+      rotation 0 1 0 1.5707963268
+      name "line_center_camera"
+      fieldOfView 0.35
+      width 16
+      height 16
+    }
+    Camera {
+      translation 0.12 -0.085 -0.07
+      rotation 0 1 0 1.5707963268
+      name "line_right_camera"
+      fieldOfView 0.35
+      width 16
+      height 16
+    }
+    DistanceSensor {
+      translation 0.13 0.075 -0.115
+      rotation 0 1 0 1.5707963268
+      name "ir_line_0"
+      type "infra-red"
+      numberOfRays 3
+      aperture 0.08
+      gaussianWidth 0.8
+      resolution 1
+      redColorSensitivity 1
+      lookupTable [ 0 1000 0.002, 0.10 100 0.004 ]
+    }
+    DistanceSensor {
+      translation 0.13 0.05 -0.115
+      rotation 0 1 0 1.5707963268
+      name "ir_line_1"
+      type "infra-red"
+      numberOfRays 3
+      aperture 0.08
+      gaussianWidth 0.8
+      resolution 1
+      redColorSensitivity 1
+      lookupTable [ 0 1000 0.002, 0.10 100 0.004 ]
+    }
+    DistanceSensor {
+      translation 0.13 0.025 -0.115
+      rotation 0 1 0 1.5707963268
+      name "ir_line_2"
+      type "infra-red"
+      numberOfRays 3
+      aperture 0.08
+      gaussianWidth 0.8
+      resolution 1
+      redColorSensitivity 1
+      lookupTable [ 0 1000 0.002, 0.10 100 0.004 ]
+    }
+    DistanceSensor {
+      translation 0.13 0 -0.115
+      rotation 0 1 0 1.5707963268
+      name "ir_line_3"
+      type "infra-red"
+      numberOfRays 3
+      aperture 0.08
+      gaussianWidth 0.8
+      resolution 1
+      redColorSensitivity 1
+      lookupTable [ 0 1000 0.002, 0.10 100 0.004 ]
+    }
+    DistanceSensor {
+      translation 0.13 -0.025 -0.115
+      rotation 0 1 0 1.5707963268
+      name "ir_line_4"
+      type "infra-red"
+      numberOfRays 3
+      aperture 0.08
+      gaussianWidth 0.8
+      resolution 1
+      redColorSensitivity 1
+      lookupTable [ 0 1000 0.002, 0.10 100 0.004 ]
+    }
+    DistanceSensor {
+      translation 0.13 -0.05 -0.115
+      rotation 0 1 0 1.5707963268
+      name "ir_line_5"
+      type "infra-red"
+      numberOfRays 3
+      aperture 0.08
+      gaussianWidth 0.8
+      resolution 1
+      redColorSensitivity 1
+      lookupTable [ 0 1000 0.002, 0.10 100 0.004 ]
+    }
+    DistanceSensor {
+      translation 0.13 -0.075 -0.115
+      rotation 0 1 0 1.5707963268
+      name "ir_line_6"
+      type "infra-red"
+      numberOfRays 3
+      aperture 0.08
+      gaussianWidth 0.8
+      resolution 1
+      redColorSensitivity 1
+      lookupTable [ 0 1000 0.002, 0.10 100 0.004 ]
+    }
+    LED {
+      translation -0.10 0 0.08
+      name "rgb_status_led"
+      color []
+      gradual TRUE
+      children [
+        Shape {
+          appearance PBRAppearance { baseColor 0.2 0.2 0.2 roughness 0.4 metalness 0 }
+          geometry Sphere { radius 0.025 }
+        }
+        PointLight { attenuation 0 0 1 color 0 0 0 intensity 0.4 location 0 0 0.03 on FALSE }
+      ]
+    }
+    DistanceSensor {
+      translation 0.19 0 0.025
+      name "front_obstacle_sensor"
+      type "infra-red"
+      lookupTable [ 0 1000 0, 0.5 0 0 ]
+    }
+    HingeJoint {
+      jointParameters HingeJointParameters { anchor 0 0.17 -0.05 axis 0 1 0 }
+      device [
+        RotationalMotor { name "left_wheel_motor" maxVelocity 8 maxTorque 2 }
+        PositionSensor { name "left_wheel_encoder" }
+      ]
+      endPoint Solid {
+        translation 0 0.17 -0.05
+        rotation 1 0 0 1.5708
+        children [
+          Shape {
+            appearance PBRAppearance { baseColor 0.08 0.08 0.09 roughness 1 metalness 0 }
+            geometry Cylinder { radius 0.10 height 0.04 }
+          }
+        ]
+        name "left_wheel"
+        boundingObject Cylinder { radius 0.10 height 0.04 }
+        physics Physics { density -1 mass 0.12 }
+      }
+    }
+    BallJoint {
+    jointParameters BallJointParameters { anchor -0.14 0 -0.115 }
+      endPoint Solid {
+        translation -0.14 0 -0.115
+        children [
+          Shape {
+            appearance PBRAppearance { baseColor 0.08 0.08 0.09 roughness 0.7 metalness 0 }
+            geometry Sphere { radius 0.035 }
+          }
+        ]
+        name "rear_ball_caster"
+        boundingObject Sphere { radius 0.035 }
+        physics Physics { density -1 mass 0.005 }
+      }
+    }
+    HingeJoint {
+      jointParameters HingeJointParameters { anchor 0 -0.17 -0.05 axis 0 1 0 }
+      device [
+        RotationalMotor { name "right_wheel_motor" maxVelocity 8 maxTorque 2 }
+        PositionSensor { name "right_wheel_encoder" }
+      ]
+      endPoint Solid {
+        translation 0 -0.17 -0.05
+        rotation 1 0 0 1.5708
+        children [
+          Shape {
+            appearance PBRAppearance { baseColor 0.08 0.08 0.09 roughness 1 metalness 0 }
+            geometry Cylinder { radius 0.10 height 0.04 }
+          }
+        ]
+        name "right_wheel"
+        boundingObject Cylinder { radius 0.10 height 0.04 }
+        physics Physics { density -1 mass 0.12 }
+      }
+    }
+  ]
+  name "eLLo"
+  controller "ello_starter"
+  controllerArgs [ ]
+  boundingObject Box { size 0.35 0.26 0.11 }
+  physics Physics { density -1 mass 1.0 centerOfMass [ -0.05 0 0 ] }
+}

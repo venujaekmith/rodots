@@ -26,7 +26,7 @@ addEventListener('resize', resize);
 
 function fit(){
   const pts = [];
-  if(data) pts.push(...[...data.junctions, ...data.turns, data.robot].map(o => P(o.x,o.y)));
+  if(data) pts.push(...[...data.junctions, ...data.turns, ...(data.checkpoints||[]), data.robot].map(o => P(o.x,o.y)));
   if(!pts.length) return;
   const xs = pts.map(p=>p[0]), ys = pts.map(p=>p[1]);
   const minx=Math.min(...xs)-0.8, maxx=Math.max(...xs)+0.8, miny=Math.min(...ys)-0.8, maxy=Math.max(...ys)+0.8;
@@ -92,6 +92,16 @@ function draw(){
     }
   }
   ctx.setLineDash([]);
+  // remembered out-of-order checkpoints (square in pad colour, ring = current goal)
+  const CP = {GREEN:'#2e9e4f', RED:'#d93a3a', BLUE:'#3a6fd9', YELLOW:'#e6b800'};
+  ctx.font = `bold ${10*d}px system-ui`; ctx.textAlign='center'; ctx.textBaseline='middle';
+  for(const c of (data.checkpoints||[])){
+    const p = T(c.x,c.y), r = 9*d;
+    ctx.fillStyle = CP[c.color]||'#888'; ctx.fillRect(p[0]-r,p[1]-r,2*r,2*r);
+    ctx.strokeStyle = css('--fg'); ctx.lineWidth = (c.goal?3:1.5)*d; ctx.strokeRect(p[0]-r,p[1]-r,2*r,2*r);
+    if(c.goal){ ctx.beginPath(); ctx.arc(p[0],p[1],r+6*d,0,7); ctx.stroke(); }
+    ctx.fillStyle = '#fff'; ctx.fillText(c.color[0], p[0], p[1]+0.5*d);
+  }
   ctx.fillStyle = css('--muted');
   for(const t of data.turns){ const p = T(t.x,t.y); ctx.fillRect(p[0]-3*d,p[1]-3*d,6*d,6*d); }
   ctx.font = `${11*d}px system-ui`; ctx.textAlign='center'; ctx.textBaseline='middle';
@@ -121,6 +131,8 @@ function renderInfo(){
   h += `<h2>Graph</h2><dl><dt>junctions</dt><dd>${data.junctions.length}</dd><dt>edges</dt><dd>${data.edges.length}</dd>
   <dt>corners</dt><dd>${data.turns.length}</dd><dt>stack</dt><dd>${data.stack.join(' → ')||'—'}</dd>
   <dt>failed</dt><dd>${data.failed_edges.map(f=>`${f[0]}${DIRS[f[1]]}×${f[2]}`).join(', ')||'—'}</dd></dl>`;
+  h += `<h2>Stored checkpoints</h2><dl>` + ((data.checkpoints||[]).map(c =>
+    `<dt>${c.color}${c.goal?' ➜':''}</dt><dd>node ${c.node} ${DIRS[c.dir]} +${c.offset}m${c.goal?` · try ${c.attempts}`:''}</dd>`).join('') || '<dd style="color:var(--muted)">none</dd>') + '</dl>';
   if(j){
     h += `<h2>Node ${j.id}</h2><dl><dt>pos</dt><dd>${j.x.toFixed(2)}, ${j.y.toFixed(2)}</dd>` +
       Object.entries(j.branches).map(([d,s])=>{
