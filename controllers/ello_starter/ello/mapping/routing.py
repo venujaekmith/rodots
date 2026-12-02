@@ -68,8 +68,8 @@ def shortest_path(graph, start_id, goal_id, allow_soft_blocked=False, allow_root
 
 
 def route_to_frontier(graph, start_id, allow_soft_blocked=False):
-    """Hop-weighted route to the nearest junction (not the root, not `start_id`) with an UNTRIED branch.
-    Edges already driven repeatedly are discouraged. Returns [(node_id, exit_dir), ...] or None."""
+    """Distance-weighted route to the nearest junction (not the root, not `start_id`) with an UNTRIED
+    branch. Edges already driven repeatedly are discouraged. Returns [(node_id, exit_dir), ...] or None."""
 
     def expand(curr_id):
         curr = graph.junctions[curr_id]
@@ -79,9 +79,10 @@ def route_to_frontier(graph, start_id, allow_soft_blocked=False):
             penalty = _soft_penalty(graph, curr, d, allow_soft_blocked)
             if penalty is None:
                 continue
-            base = penalty if penalty else 1.0
+            seg_len = max(CFG.graph.min_edge_length,
+                          graph.edge_length(curr_id, d, graph.junctions[nbr_id], curr))
             traversals = graph.edge_traversals.get((curr_id, d), 0)
-            yield nbr_id, d, base + CFG.graph.revisit_penalty * max(0, traversals - 1)
+            yield nbr_id, d, seg_len + penalty + CFG.graph.revisit_penalty * max(0, traversals - 1)
 
     def is_frontier(nid):
         return nid != ROOT_ID and nid != start_id and bool(graph.junctions[nid].untried_dirs())

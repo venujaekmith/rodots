@@ -167,12 +167,16 @@ Priority at every junction:
 1. next hop of a **guided route** (Dijkstra path to a far frontier or a remembered pad);
 2. **goal route** if a remembered out-of-order pad is now due;
 3. best-scoring **UNTRIED** branch here (`mapping/scoring.py`);
-4. **pop** the stack and drive back to the parent;
-5. **frontier transfer**: Dijkstra to the nearest junction anywhere with an UNTRIED branch (retrying with soft-blocked edges);
-6. nothing left → `STOPPED`.
+4. **frontier transfer**: Dijkstra (corridor length in metres, not hops) to the nearest junction anywhere with an
+   UNTRIED branch. This uses loop edges, so an exhausted node takes the shortest way out instead of retracing the DFS tree;
+5. **pop** the stack and drive back to the parent (only if no frontier is reachable over known edges);
+6. frontier transfer again, retrying soft-blocked edges;
+7. nothing left → `STOPPED`.
 
 `APPROACH` hands arrivals to the explorer: `on_return_arrival` (back at the stack top), `on_backtrack_arrival`
 (reached the node we were driving to; topology wins over odometry), `on_new_multiway` (loop closure or register + push).
+On a **loop closure** the robot does not bounce back down the corridor it just drove: it re-roots the stack at the
+known junction (`_resync_stack_to`) and calls `step_dfs` there.
 
 ### Failure ledger
 `TopologyGraph.record_failed_branch` marks the edge `BLOCKED` at both ends and counts failures; routing skips
@@ -274,6 +278,9 @@ condition, a changed soft-block cost, a removed turn guard); each was caught.
 
 * `fake_webots.py` fakes the Webots `controller` module; `sim_world.py` is a small kinematic maze simulator using the
   numbers in `docs/ROBOT_SPEC.md` (IR pitch 0.025 m, line 0.04 m, cameras at +0.13/±0.12 m, 8 rad/s motors).
+* **Intentional divergence:** the frontier-first ordering, distance-weighted `route_to_frontier` and the loop-closure
+  continue (section 6) postdate the frozen baseline, so `compare.py` / `diff_ops.py` will now report differences in
+  those paths by design. Re-freeze the baseline (below) once you are happy with the behaviour.
 * It is **not** a Webots replacement: it checks that old and new behave identically, not that either is optimal.
 * After an *intentional* behaviour change these tools will report differences by design. Re-freeze a new baseline
   by copying the current controller to `versions/` and updating `BASELINE` in `tools/equivalence/paths.py`.

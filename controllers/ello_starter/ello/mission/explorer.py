@@ -3,9 +3,11 @@
 At every junction `step_dfs` picks, in priority order:
   1. the next hop of a guided route (shortest path to a far-away frontier or a remembered pad),
   2. the best-scoring UNTRIED branch here,
-  3. a pop of the DFS stack (backtrack to the parent),
-  4. a Dijkstra jump to the nearest junction anywhere that still has an UNTRIED branch,
-  5. nothing left -> STOPPED.
+  3. a Dijkstra jump to the nearest junction anywhere that still has an UNTRIED branch (uses loop edges,
+     so it beats retracing the DFS tree path),
+  4. a pop of the DFS stack (backtrack to the parent) if no frontier is reachable over known edges,
+  5. the same Dijkstra jump retrying soft-blocked edges,
+  6. nothing left -> STOPPED.
 
 The explorer also owns the "arrival" handlers that APPROACH calls once it knows what kind of crossing it
 reached (returning to the stack top, backtracking to a target, a brand-new junction, a loop closure).
@@ -65,8 +67,9 @@ class Explorer:
         if (self._follow_guided_route(node)
                 or (self.ctx.checkpoints.goal is not None and self._plan_goal_route(node))
                 or self._explore_here(node)
+                or self._transfer_to_frontier(node, allow_soft_blocked=False)
                 or self._backtrack_to_parent(node)
-                or self._transfer_to_frontier(node)):
+                or self._transfer_to_frontier(node, allow_soft_blocked=True)):
             return
         print("All reachable maze branches explored: stopping.")
         self.ctx.fsm.go(names.STOPPED)
@@ -119,16 +122,15 @@ class Explorer:
         self.command_turn(node, ret_dir, check_obstacle=False)
         return True
 
-    def _transfer_to_frontier(self, node):
+    def _transfer_to_frontier(self, node, allow_soft_blocked):
         graph = self.ctx.graph
-        route = routing.route_to_frontier(graph, node.node_id, allow_soft_blocked=False)
-        if route is None:
-            route = routing.route_to_frontier(graph, node.node_id, allow_soft_blocked=True)
-            for nid, bdir in route or []:
-                if graph.junctions[nid].branches.get(bdir) == BLOCKED:
-                    graph.junctions[nid].mark_branch(bdir, UNTRIED)
+        route = routing.route_to_frontier(graph, node.node_id, allow_soft_blocked=allow_soft_blocked)
         if not route:
             return False
+        if allow_soft_blocked:
+            for nid, bdir in route:
+                if graph.junctions[nid].branches.get(bdir) == BLOCKED:
+                    graph.junctions[nid].mark_branch(bdir, UNTRIED)
         first_id, first_dir = route[0]
         self._set_active(first_id, first_dir)
         self.guided_route = route[1:]
@@ -294,10 +296,15 @@ class Explorer:
             known.add_dirs(ex.avail_dirs)
             graph.link_corridor(parent.node_id, parent.active_dir, known.node_id, ex.entry_dir)
             print(f"Loop closure: Node {parent.node_id}[{DIR_NAMES[parent.active_dir]}] "
-                  f"<-> Node {known.node_id}[{DIR_NAMES[ex.entry_dir]}]; bouncing back.")
-            self.returning_to_top = True
+                  f"<-> Node {known.node_id}[{DIR_NAMES[ex.entry_dir]}]; continuing from it.")
+            # Don't bounce back down the corridor we just came along: we are at a known junction, so
+            # re-root the stack here and let step_dfs pick the next move (untried branch here, else the
+            # shortest route to the nearest frontier).
+            self.returning_to_top = False
             self.backtrack_target_id = None
-            self.command_turn(known, ex.entry_dir, check_obstacle=False)
+            odo.heading = DIR_HEADING[self.arrival_dir]
+            self._resync_stack_to(known.node_id)
+            self.step_dfs(known)
             return
 
         if self.backtrack_target_id is not None:
