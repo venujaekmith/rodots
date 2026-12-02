@@ -1,10 +1,7 @@
-"""eLLo Stack-Anchored 4-Way Cardinal Topological Maze Solver with Checkpoint Memory.
+"""eLLo Stack-Anchored 4-Way Cardinal Topological Maze Solver.
 
 Features:
 - Telemetry-calibrated IR sensing (black ~100, floor ~200, green start pad ~290, threshold 145.0)
-- Out-of-order checkpoint memory: caches BLUE/YELLOW locations & dual corridor ports when
-  discovered early, protects checkpoint spurs from BLOCKED marking, and executes an
-  immediate U-turn + Euclidean Dijkstra shortest path as soon as the prerequisite pad is confirmed.
 """
 
 from collections import deque
@@ -199,17 +196,6 @@ class StackFrame:
     active_dir: int            # Cardinal direction currently/last taken OUT of this node
 
 
-@dataclass
-class CheckpointMemory:
-    color: str
-    x: float
-    y: float
-    anchor_node_id: int
-    branch_dir: int
-    travel_from_anchor: float
-    stack_copy: list
-
-
 class ElloCardinalStackController:
     FOLLOW = "FOLLOW"
     APPROACH = "APPROACH"
@@ -301,11 +287,8 @@ class ElloCardinalStackController:
         self.returning_to_top = False
         self.backtrack_target_id = None
 
-        # Out-of-order Checkpoint Memory & Shortest-Path Guided Routes
-        self.checkpoint_records = {}     # color -> CheckpointMemory
-        self.checkpoint_edges = {}       # (node_id, branch_dir) -> color
+        # Shortest-path guided routes to unexplored frontiers
         self.guided_route = []           # list[(node_id, next_dir)]
-        self.guided_is_checkpoint = False
 
         # State Machine Registers
         self.state = self.FOLLOW
@@ -364,33 +347,10 @@ class ElloCardinalStackController:
         src.mark_branch(src_dir, EXPLORED)
         dst.mark_branch(dst_entry_dir, EXPLORED)
 
-        # Propagate any cached checkpoint on this corridor to both entry ports
-        if (src_id, src_dir) in self.checkpoint_edges:
-            self.checkpoint_edges[(dst_id, dst_entry_dir)] = self.checkpoint_edges[(src_id, src_dir)]
-        elif (dst_id, dst_entry_dir) in self.checkpoint_edges:
-            self.checkpoint_edges[(src_id, src_dir)] = self.checkpoint_edges[(dst_id, dst_entry_dir)]
-
-    def is_checkpoint_edge(self, node_id, branch_dir):
-        if (node_id, branch_dir) in self.checkpoint_edges:
-            return True
-        node = self.junctions.get(node_id)
-        if node and branch_dir in node.links:
-            if node.links[branch_dir] in self.checkpoint_edges:
-                return True
-        for rec in self.checkpoint_records.values():
-            if rec.anchor_node_id == node_id and rec.branch_dir == branch_dir:
-                return True
-        return False
-
     def record_failed_branch(self, node_id, branch_dir):
         node = self.junctions.get(node_id)
         if node is None:
             return
-        # Never mark a branch containing a cached checkpoint (e.g., BLUE on a dead-end spur) as BLOCKED
-        if self.is_checkpoint_edge(node_id, branch_dir):
-            node.mark_branch(branch_dir, EXPLORED)
-            return
-
         key = (node_id, branch_dir)
         self.failed_edges[key] = self.failed_edges.get(key, 0) + 1
         node.mark_branch(branch_dir, BLOCKED)
@@ -554,120 +514,6 @@ class ElloCardinalStackController:
                     heapq.heappush(pq, (new_cost, nbr_id))
         return None
 
-    def best_graph_route_to_checkpoint(self, start_id, rec):
-        """Find minimum-cost Dijkstra route from `start_id` to any entry port of cached checkpoint `rec`."""
-        entry_ports = [(rec.anchor_node_id, rec.branch_dir)]
-        anchor = self.junctions.get(rec.anchor_node_id)
-        if anchor and rec.branch_dir in anchor.links:
-            nbr_id, nbr_entry = anchor.links[rec.branch_dir]
-            if (nbr_id, nbr_entry) not in entry_ports:
-                entry_ports.append((nbr_id, nbr_entry))
-
-        best_cost = float("inf")
-        best_route = None
-        for goal_id, entry_dir in entry_ports:
-            cost, steps = self.dijkstra_shortest_path(start_id, goal_id, allow_soft_blocked=False)
-            if steps is None:
-                cost, steps = self.dijkstra_shortest_path(start_id, goal_id, allow_soft_blocked=True)
-            if steps is not None:
-                total = cost + max(0.25, rec.travel_from_anchor)
-                if total < best_cost:
-                    best_cost = total
-                    route = list(steps)
-                    if entry_dir is not None:
-                        route.append((goal_id, entry_dir))
-                    best_route = route
-        return best_cost, best_route
-
-    def build_lca_fallback_route(self, rec):
-        """Fallback stack-tree route if graph links were incomplete."""
-        route = []
-        target_stack = rec.stack_copy
-        lca_idx = 0
-        limit = min(len(self.dfs_stack), len(target_stack))
-        while lca_idx < limit and self.dfs_stack[lca_idx].node_id == target_stack[lca_idx].node_id:
-            lca_idx += 1
-        lca_idx -= 1
-
-        if lca_idx >= 0:
-            for i in range(len(self.dfs_stack) - 1, lca_idx, -1):
-                frame = self.dfs_stack[i]
-                route.append((frame.node_id, frame.return_dir))
-            for i in range(lca_idx, len(target_stack) - 1):
-                saved = target_stack[i]
-                route.append((saved.node_id, saved.active_dir))
-        if rec.branch_dir is not None:
-            route.append((rec.anchor_node_id, rec.branch_dir))
-        return route
-
-    def activate_fast_checkpoint_recall(self, color, at_junction_node=None):
-        """Plan and initiate the fastest return route to an already-memorized checkpoint `color`."""
-        rec = self.checkpoint_records.get(color)
-        if not rec or not self.dfs_stack:
-            return False
-
-        # Case 1: Robot is currently centered on a junction node
-        if at_junction_node is not None:
-            _, route = self.best_graph_route_to_checkpoint(at_junction_node.node_id, rec)
-            if not route:
-                route = self.build_lca_fallback_route(rec)
-            if route:
-                self.guided_route = route
-                self.guided_is_checkpoint = True
-                print(f"FAST-RETURN: Routing to cached {color} from Node {at_junction_node.node_id} "
-                      f"({len(route)} hop(s))")
-                return True
-            return False
-
-        # Case 2: Robot just confirmed prerequisite checkpoint mid-corridor
-        top = self.dfs_stack[-1]
-        back_node_id = top.node_id
-        back_dir = top.active_dir
-        dist_from_back = max(0.15, self.travelled - self.last_decision_dist)
-
-        # Already driving straight toward `color` on the exact same corridor -> keep going!
-        if back_node_id == rec.anchor_node_id and back_dir == rec.branch_dir and rec.travel_from_anchor > dist_from_back:
-            print(f"FAST-RETURN: Cached {color} is straight ahead on current corridor!")
-            return True
-
-        cost_back, route_back = self.best_graph_route_to_checkpoint(back_node_id, rec)
-        if route_back is None:
-            route_back = self.build_lca_fallback_route(rec)
-            cost_back = 10.0 + len(route_back)
-        total_back = 0.35 + dist_from_back + cost_back
-
-        total_fwd = float("inf")
-        route_fwd = None
-        back_node = self.junctions.get(back_node_id)
-        if back_node and back_dir in back_node.links:
-            fwd_node_id, _ = back_node.links[back_dir]
-            fwd_node = self.junctions.get(fwd_node_id)
-            rem_fwd = max(0.20, math.hypot(fwd_node.x - self.x, fwd_node.y - self.y)) if fwd_node else 0.60
-            cost_fwd, route_fwd = self.best_graph_route_to_checkpoint(fwd_node_id, rec)
-            if route_fwd is not None:
-                total_fwd = rem_fwd + cost_fwd
-
-        if route_fwd is not None and total_fwd < total_back:
-            self.guided_route = route_fwd
-            self.guided_is_checkpoint = True
-            print(f"FAST-RETURN: Continuing forward to cached {color} ({len(route_fwd)} hop(s))")
-            return True
-
-        if route_back:
-            self.guided_route = route_back
-            self.guided_is_checkpoint = True
-            self.returning_to_top = True
-            self.backtrack_target_id = None
-            self.dir_idx = heading_to_cardinal(self.heading)
-            self.target_dir = turn_back(self.dir_idx)
-            self.target_heading = DIR_HEADING[self.target_dir]
-            self.state = self.ABORT_TURN
-            print(f"FAST-RETURN: Immediate U-turn toward cached {color} via Node {back_node_id} "
-                  f"({len(route_back)} hop(s))")
-            return True
-
-        return False
-
     # --- Motion & Odometry ---
     def set_wheels(self, left_v, right_v):
         self.left_motor.setVelocity(clamp(left_v, -self.max_vel, self.max_vel))
@@ -818,28 +664,21 @@ class ElloCardinalStackController:
         self.state = self.TURN
 
     def step_dfs(self, node):
-        # 1. Guided route (fast checkpoint recall or Dijkstra jump to distant UNTRIED frontier)
+        # 1. Guided route (Dijkstra jump to distant UNTRIED frontier)
         if self.guided_route:
             expected_id, next_dir = self.guided_route[0]
-            can_follow = (
-                node.node_id == expected_id
-                and (self.guided_is_checkpoint or node.branches.get(next_dir) != BLOCKED)
-            )
+            can_follow = node.node_id == expected_id and node.branches.get(next_dir) != BLOCKED
             if can_follow:
                 self.guided_route.pop(0)
-                is_final_cp_spur = self.guided_is_checkpoint and not self.guided_route
-                if not self.guided_route:
-                    self.guided_is_checkpoint = False
                 if self.dfs_stack and self.dfs_stack[-1].node_id == node.node_id:
                     self.dfs_stack[-1].active_dir = next_dir
-                if not is_final_cp_spur and node.links.get(next_dir):
+                if node.links.get(next_dir):
                     self.backtrack_target_id = node.links[next_dir][0]
                 else:
                     self.backtrack_target_id = None
                 self.command_turn(node, next_dir, check_obstacle=False)
                 return
             self.guided_route.clear()
-            self.guided_is_checkpoint = False
 
         # 2. Explore highest-scoring local UNTRIED branch at `node`
         untried = node.untried_dirs()
@@ -887,7 +726,6 @@ class ElloCardinalStackController:
             if self.dfs_stack and self.dfs_stack[-1].node_id == first_id:
                 self.dfs_stack[-1].active_dir = first_dir
             self.guided_route = route[1:]
-            self.guided_is_checkpoint = False
             self.returning_to_top = False
             self.backtrack_target_id = self.junctions[first_id].links.get(first_dir, (None, None))[0]
             print(f"Frontier transfer from Node {node.node_id} -> {DIR_NAMES[first_dir]} "
@@ -981,14 +819,11 @@ class ElloCardinalStackController:
         if self.dfs_stack and not self.returning_to_top:
             top = self.dfs_stack[-1]
             if self.backtrack_target_id is None and top.active_dir is not None:
-                was_cp = self.is_checkpoint_edge(top.node_id, top.active_dir)
                 self.record_failed_branch(top.node_id, top.active_dir)
-                if not was_cp:
-                    print(f"{reason}: marked {DIR_NAMES[top.active_dir]} BLOCKED at Node {top.node_id}")
+                print(f"{reason}: marked {DIR_NAMES[top.active_dir]} BLOCKED at Node {top.node_id}")
             elif self.backtrack_target_id is not None:
                 self.backtrack_target_id = top.node_id
         self.guided_route.clear()
-        self.guided_is_checkpoint = False
         self.returning_to_top = True
         self.dir_idx = heading_to_cardinal(self.heading)
         self.target_dir = turn_back(self.dir_idx)
@@ -1023,34 +858,6 @@ class ElloCardinalStackController:
 
         expected = CHECKPOINTS[self.target_idx] if self.target_idx < len(CHECKPOINTS) else None
 
-        # Memorize any checkpoint (especially out-of-order BLUE or YELLOW)
-        if color not in self.checkpoint_records and self.dfs_stack:
-            top = self.dfs_stack[-1]
-            stack_copy = [
-                StackFrame(f.node_id, f.x, f.y, f.return_dir, f.active_dir)
-                for f in self.dfs_stack
-            ]
-            travel_on_branch = max(0.0, self.travelled - self.last_decision_dist)
-            self.checkpoint_records[color] = CheckpointMemory(
-                color=color,
-                x=self.x,
-                y=self.y,
-                anchor_node_id=top.node_id,
-                branch_dir=top.active_dir,
-                travel_from_anchor=travel_on_branch,
-                stack_copy=stack_copy,
-            )
-            self.checkpoint_edges[(top.node_id, top.active_dir)] = color
-            anchor = self.junctions.get(top.node_id)
-            if anchor and top.active_dir in anchor.links:
-                self.checkpoint_edges[anchor.links[top.active_dir]] = color
-
-            if color != expected:
-                print(f"MEMORY: Cached {color} at Node {top.node_id} -> {DIR_NAMES[top.active_dir]} "
-                      f"({self.x:.2f}, {self.y:.2f}) — waiting for {expected} first")
-            else:
-                print(f"Saved stack path to {color} (Node {top.node_id} via {DIR_NAMES[top.active_dir]})")
-
         if color == expected:
             self.target_idx += 1
             self.blink_color = color
@@ -1066,10 +873,6 @@ class ElloCardinalStackController:
                 self.finish_target_dist = self.travelled + YELLOW_CENTER_DRIVE
                 self.state = self.FINISH
                 return
-
-            next_color = CHECKPOINTS[self.target_idx] if self.target_idx < len(CHECKPOINTS) else None
-            if next_color and next_color in self.checkpoint_records:
-                self.activate_fast_checkpoint_recall(next_color, at_junction_node=None)
 
     # --- Main Control Loop ---
     def run(self):
