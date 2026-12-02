@@ -12,6 +12,8 @@ import sys
 
 from controller import Camera, Robot
 
+import graph_export  # optional debug viz; remove with the call in run()
+
 
 # --- Hardware & Geometry (ROBOT_SPEC.md) ---
 IR_NAMES = [f"ir_line_{i}" for i in range(7)]
@@ -43,7 +45,7 @@ TURN_MIN_SPEED = 1.0
 TURN_MAX_SPEED = 2.8
 TURN_GAIN = 2.9
 TURN_TOLERANCE = 0.028         # rad (~1.6 deg)
-TURN_CAPTURE_WINDOW = math.radians(24.0)
+TURN_CAPTURE_WINDOW = math.radians(10.0)  # line seen this close to target => stop turning (0.13 m lever arm)
 KP, KI, KD = 1.15, 0.015, 0.65
 
 # --- Telemetry-Calibrated IR & Crossing Parameters ---
@@ -64,10 +66,11 @@ OUTER_CONFIRM_STEPS = 2        # consecutive frames of contiguous crossbar to en
 BRANCH_MIN_HITS = 2            # minimum hits in crossbar/straight windows
 JUNCTION_COOLDOWN_DIST = 0.18  # m: travel required after a turn before next crossing
 LOOP_MIN_TRAVEL = 1.60         # m: minimum corridor travel before self-loop closure is allowed
-NODE_STRICT_RADIUS = 0.55      # m: unconditional junction match radius
-NODE_PORT_RADIUS = 1.00        # m: loop-closure radius when entry port is still UNTRIED
-BACKTRACK_SNAP_RADIUS = 1.50   # m: snap radius when returning to known stack node
+NODE_STRICT_RADIUS = 0.40      # m: unconditional junction match radius (< min junction spacing 0.8 m)
+NODE_PORT_RADIUS = 0.55        # m: loop-closure radius when entry port is still UNTRIED
+BACKTRACK_SNAP_RADIUS = 0.70   # m: snap radius when returning to known stack node
 TURN_MATCH_RADIUS = 0.35       # m: deduplicate 90° corner TurnNodes
+CARDINAL_LOCK_MAX = math.radians(60.0)  # yaw lock / axis snap while tracking a line within this of the corridor direction
 
 # --- Three-Stage Obstacle Detection (Clear = 0.0, Obstacle > 500) ---
 OBSTACLE_SLOWDOWN = 300.0      # early warning zone to throttle speed smoothly
@@ -272,6 +275,12 @@ class ElloCardinalStackController:
         self.last_turn_dist = -10.0
         self.last_decision_dist = -10.0
 
+        # Axis anchors: in an axis-aligned corridor the cross-axis coordinate is constant
+        self.anchor_x = 0.0
+        self.anchor_y = 0.0
+        self.corridor_pts = []           # corner points passed since leaving the last node
+        self.edge_paths = {}             # (node_id, dir) -> [(x, y), ...] polyline out of that node
+
         # Topological Graph, Failure Ledger & Strict DFS Call Stack
         self.junctions = {}              # node_id -> JunctionNode
         self.turns = []                  # list[TurnNode]
@@ -341,6 +350,11 @@ class ElloCardinalStackController:
                 old_node = self.junctions.get(old_id)
                 if old_node and old_node.links.get(old_dir) == (dst_id, dst_entry_dir):
                     del old_node.links[old_dir]
+
+        path = [(src.x, src.y)] + list(self.corridor_pts) + [(dst.x, dst.y)]
+        self.edge_paths[(src_id, src_dir)] = path
+        self.edge_paths[(dst_id, dst_entry_dir)] = path[::-1]
+        self.corridor_pts = []
 
         src.links[src_dir] = (dst_id, dst_entry_dir)
         dst.links[dst_entry_dir] = (src_id, src_dir)
@@ -424,6 +438,13 @@ class ElloCardinalStackController:
                     parent[nbr_id] = (curr_id, d, nbr_entry)
                     queue.append(nbr_id)
 
+    def edge_length(self, node_id, d, nbr, curr):
+        """Travelled length of a corridor (through its corners), straight-line fallback."""
+        path = self.edge_paths.get((node_id, d))
+        if not path:
+            return math.hypot(nbr.x - curr.x, nbr.y - curr.y)
+        return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(path, path[1:]))
+
     def dijkstra_shortest_path(self, start_id, goal_id, allow_soft_blocked=False):
         """Return (total_distance_cost, [(node_id, exit_dir), ...]) between two junction nodes."""
         if start_id == goal_id:
@@ -460,7 +481,7 @@ class ElloCardinalStackController:
                     penalty = 0.0
 
                 nbr = self.junctions[nbr_id]
-                seg_len = max(0.35, math.hypot(nbr.x - curr.x, nbr.y - curr.y))
+                seg_len = max(0.35, self.edge_length(curr_id, d, nbr, curr))
                 new_cost = cost + seg_len + penalty
                 if new_cost < dist.get(nbr_id, float("inf")):
                     dist[nbr_id] = new_cost
@@ -536,6 +557,27 @@ class ElloCardinalStackController:
         self.y += ds * math.sin(mid)
         self.heading = angle_wrap(self.heading + dth)
         self.travelled += abs(ds)
+
+    def apply_axis_snap(self):
+        """Hold the cross-axis coordinate to its anchor while tracking a cardinal corridor."""
+        if self.state not in (self.FOLLOW, self.APPROACH) or self.lost_steps > 0:
+            return
+        card = self.dir_idx
+        if abs(angle_wrap(DIR_HEADING[card] - self.heading)) > CARDINAL_LOCK_MAX:
+            return
+        if card % 2 == 0:       # travelling along world x -> y is constant
+            self.y = self.anchor_y
+        else:
+            self.x = self.anchor_x
+
+    def update_axis_anchor(self, new_dir):
+        """Call at turn completion (robot is on the intersection centre, before dir_idx changes)."""
+        if new_dir % 2 == self.dir_idx % 2:
+            return              # U-turn keeps the same corridor axis
+        if new_dir % 2 == 0:
+            self.anchor_y = self.y
+        else:
+            self.anchor_x = self.x
 
     # --- Sensors (Calibrated to 100 Black / 200 Floor / 290 Start Pad) ---
     def read_ir_valid(self):
@@ -657,6 +699,7 @@ class ElloCardinalStackController:
         self.target_dir = next_dir
         self.target_heading = DIR_HEADING[next_dir]
         self.last_decision_dist = self.travelled
+        self.corridor_pts = []
         key = (node.node_id, next_dir)
         self.edge_traversals[key] = self.edge_traversals.get(key, 0) + 1
         self.pending_node = node if check_obstacle else None
@@ -789,10 +832,9 @@ class ElloCardinalStackController:
         if abs(err) <= 0.30 and abs(d_err) <= 0.12:
             self.straight_stable_steps += 1
             if self.straight_stable_steps >= 6:
-                nearest_card = heading_to_cardinal(self.heading)
-                card_err = angle_wrap(DIR_HEADING[nearest_card] - self.heading)
-                if abs(card_err) < math.radians(18.0):
-                    self.dir_idx = nearest_card
+                # Tracking a line stably => physical heading == corridor direction (dir_idx)
+                card_err = angle_wrap(DIR_HEADING[self.dir_idx] - self.heading)
+                if abs(card_err) < CARDINAL_LOCK_MAX:
                     self.heading = angle_wrap(self.heading + 0.15 * card_err)
         else:
             self.straight_stable_steps = 0
@@ -824,6 +866,7 @@ class ElloCardinalStackController:
             elif self.backtrack_target_id is not None:
                 self.backtrack_target_id = top.node_id
         self.guided_route.clear()
+        self.corridor_pts = []
         self.returning_to_top = True
         self.dir_idx = heading_to_cardinal(self.heading)
         self.target_dir = turn_back(self.dir_idx)
@@ -882,6 +925,8 @@ class ElloCardinalStackController:
         while self.robot.step(self.step_ms) != -1:
             self.steps += 1
             self.update_odometry()
+            self.apply_axis_snap()
+            graph_export.update(self)
             vals = self.read_ir_valid()
 
             if len(cal_samples) < CALIBRATION_STEPS:
@@ -952,7 +997,10 @@ class ElloCardinalStackController:
                     self.outer_votes = 0
                     self.straight_hits = 0
                     self.approach_start_dist = self.travelled
-                    self.arrival_dir = heading_to_cardinal(self.heading)
+                    if abs(angle_wrap(DIR_HEADING[self.dir_idx] - self.heading)) < CARDINAL_LOCK_MAX:
+                        self.arrival_dir = self.dir_idx       # trust the corridor direction
+                    else:
+                        self.arrival_dir = heading_to_cardinal(self.heading)
                     self.dir_idx = self.arrival_dir
                     self.state = self.APPROACH
                     continue
@@ -1025,7 +1073,12 @@ class ElloCardinalStackController:
                     if self.backtrack_target_id is not None and self.backtrack_target_id in self.junctions:
                         target_node = self.junctions[self.backtrack_target_id]
                         dist_to_target = math.hypot(self.x - target_node.x, self.y - target_node.y)
-                        if dist_to_target <= BACKTRACK_SNAP_RADIUS:
+                        # Topology first: while backtracking, the first multi-way junction reached
+                        # IS the target, whatever odometry says. Distance is only a fallback.
+                        if dist_to_target <= BACKTRACK_SNAP_RADIUS or len(outgoing) >= 2:
+                            if dist_to_target > BACKTRACK_SNAP_RADIUS:
+                                print(f"Backtrack snap to Node {target_node.node_id}: odometry was "
+                                      f"{dist_to_target:.2f} m off")
                             self.x, self.y = target_node.x, target_node.y
                             self.heading = DIR_HEADING[self.arrival_dir]
                             target_node.add_dirs(avail_dirs)
@@ -1045,6 +1098,7 @@ class ElloCardinalStackController:
                         next_dir = outgoing[0]
                         delta = cardinal_delta(self.arrival_dir, next_dir)
                         self.record_turn_node(self.x, self.y, delta, self.arrival_dir, next_dir)
+                        self.corridor_pts.append((self.x, self.y))
                         self.target_dir = next_dir
                         self.target_heading = DIR_HEADING[next_dir]
                         self.pending_node = None
@@ -1071,6 +1125,10 @@ class ElloCardinalStackController:
                         self.command_turn(known, entry_dir, check_obstacle=False)
                         continue
 
+                    if self.backtrack_target_id is not None:
+                        print(f"WARN: new junction while backtracking to Node {self.backtrack_target_id} "
+                              f"at ({self.x:.2f}, {self.y:.2f})")
+
                     # Brand-new junction -> register, link to parent, and PUSH onto dfs_stack
                     node = self.register_junction(self.x, self.y, avail_dirs)
                     self.link_corridor(parent_frame.node_id, parent_frame.active_dir, node.node_id, entry_dir)
@@ -1090,8 +1148,10 @@ class ElloCardinalStackController:
                 )
                 if abs(err) <= TURN_TOLERANCE or line_captured:
                     self.set_wheels(0.0, 0.0)
+                    self.update_axis_anchor(self.target_dir)
                     self.dir_idx = self.target_dir
-                    self.heading = self.target_heading
+                    if abs(err) <= TURN_TOLERANCE:
+                        self.heading = self.target_heading   # else keep measured yaw (line capture is coarse)
                     self.last_turn_dist = self.travelled
                     self.prev_err = 0.0
                     self.integral = 0.0
@@ -1116,23 +1176,22 @@ class ElloCardinalStackController:
             elif self.state == self.ALIGN_LINE:
                 if any(bits[1:6]):
                     self.set_wheels(0.0, 0.0)
-                    self.dir_idx = self.target_dir
-                    self.heading = DIR_HEADING[self.target_dir]
+                    self.dir_idx = self.target_dir   # keep measured yaw; sweep offset is real
                     self.prev_err = 0.0
                     self.integral = 0.0
                     self.lost_steps = 0
                     self.state = self.FOLLOW
                     continue
 
-                sweep_offset = ENTRY_SWEEP_OFFSET if self.align_phase == 1 else -ENTRY_SWEEP_OFFSET
+                sweep_offset = (ENTRY_SWEEP_OFFSET, -ENTRY_SWEEP_OFFSET, 0.0)[self.align_phase - 1]
                 sweep_target = angle_wrap(self.target_heading + sweep_offset)
                 err = angle_wrap(sweep_target - self.heading)
                 if abs(err) > TURN_TOLERANCE:
                     w = clamp(TURN_GAIN * abs(err), TURN_MIN_SPEED, 1.8)
                     w = w if err > 0 else -w
                     self.set_wheels(-w, w)
-                elif self.align_phase == 1:
-                    self.align_phase = 2
+                elif self.align_phase < 3:
+                    self.align_phase += 1   # 1:+sweep, 2:-sweep, 3:return to target heading
                 else:
                     self.set_wheels(0.0, 0.0)
                     self.heading = self.target_heading
@@ -1171,7 +1230,6 @@ class ElloCardinalStackController:
                     self.pending_node = None
                     self.pending_dir = None
                     self.dir_idx = chosen_d
-                    self.heading = DIR_HEADING[chosen_d]
                     self.prev_err = 0.0
                     self.integral = 0.0
                     self.state = self.FOLLOW
@@ -1206,8 +1264,10 @@ class ElloCardinalStackController:
                 )
                 if abs(err) <= TURN_TOLERANCE or line_captured:
                     self.set_wheels(0.0, 0.0)
+                    self.update_axis_anchor(self.target_dir)
                     self.dir_idx = self.target_dir
-                    self.heading = self.target_heading
+                    if abs(err) <= TURN_TOLERANCE:
+                        self.heading = self.target_heading
                     self.last_turn_dist = -10.0
                     self.prev_err = 0.0
                     self.integral = 0.0

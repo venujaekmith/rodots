@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>eLLo Maze Graph</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>eLLo maze graph</h1>
+  <span id="status" class="pill">connecting…</span>
+  <label><input type="checkbox" id="live" checked> live</label>
+  <label><input type="checkbox" id="trail" checked> trail</label>
+  <label><input type="checkbox" id="truth" checked> ground truth</label>
+  <select id="orient"><option value="webots">Webots view (+x right)</option><option value="ctrl">Controller (N up)</option></select>
+  <button id="fit">Fit</button>
+  <button id="reset" title="Reset view and clear trail">Reset</button>
+</header>
+<main>
+  <canvas id="c"></canvas>
+  <aside id="info"></aside>
+</main>
+<div id="legend">
+  <span><i class="dot untried"></i>untried</span>
+  <span><i class="dot explored"></i>explored</span>
+  <span><i class="dot blocked"></i>blocked</span>
+  <span><i class="ring"></i>on DFS stack</span>
+  <span><i class="sq"></i>corner</span>
+  <span><i class="ring" style="border-color:var(--truth)"></i>ground truth</span><span id="orient-note"></span>
+</div>
+<script src="app.js"></script>
+</body>
+</html>
