@@ -1,0 +1,10 @@
+"""State identifiers (strings so the debug view can show them as-is)."""
+
+FOLLOW = "FOLLOW"
+APPROACH = "APPROACH"
+TURN = "TURN"
+CHECK_ENTRY = "CHECK_ENTRY"
+ALIGN_LINE = "ALIGN_LINE"
+ABORT_TURN = "ABORT_TURN"
+FINISH = "FINISH"
+STOPPED = "STOPPED"
